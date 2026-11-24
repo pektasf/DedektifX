@@ -2,7 +2,7 @@
 
 # 🛡️ NetGuard SOC v5.0
 
-**Sahte Wi-Fi (Rogue AP) • Akıllı Site Ayrıştırma (DPI) • Port/Banner/CVE Analizi • Hibrit Ağdan Atma • QoS • Oturum Denetimi (Excel) • Ağda Gizlenme**
+**Sahte Wi-Fi (Rogue AP) • Akıllı Site Ayrıştırma (DPI) • Port/Banner/CVE/Seri No Analizi • Hibrit Ağdan Atma • QoS • Oturum Denetimi (Excel) • Ağda Gizlenme**
 
 ![Python](https://img.shields.io/badge/Python-3.9%2B-blue?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
@@ -13,7 +13,7 @@
 
 ---
 
-NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) ağınızdaki cihazları izlemek, bant genişliği ve gecikme metriklerini takip etmek, ziyaret edilen web sitelerini sadeleştirerek analiz etmek, port/servis/sürüm/banner tespiti yapmak, bilinen CVE açıklarını **NIST NVD** üzerinden sorgulamak, oturum boyu ağa giren/çıkan tüm cihazları tek butonla tarayıp **Excel (`.xlsx`)** olarak aktarmak, kendi makinenizi ağda gizlemek, hibrit yöntemlerle (ARP zehirleme + TCP RST + 802.11 deauth) cihazları ağdan atmak ve laboratuvar ortamında erişim kontrolü uygulamak için geliştirilmiş bir Python izleme ve kontrol merkezidir. Hem **terminal arayüzü (CLI)** hem de tek dosyalı, bağımsız (framework'süz) **canlı web paneli** sunar.
+NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) ağınızdaki cihazları izlemek, bant genişliği ve gecikme metriklerini takip etmek, ziyaret edilen web sitelerini sadeleştirerek analiz etmek, port/servis/sürüm/banner ve **seri numarası** tespiti yapmak, bilinen CVE açıklarını **NIST NVD** üzerinden sorgulamak, oturum boyu ağa giren/çıkan tüm cihazları tek butonla tarayıp **Excel (`.xlsx`)** olarak aktarmak, kendi makinenizi ağda gizlemek, hibrit yöntemlerle (ARP zehirleme + TCP RST + 802.11 deauth) cihazları ağdan atmak ve laboratuvar ortamında erişim kontrolü uygulamak için geliştirilmiş bir Python izleme ve kontrol merkezidir. Hem **terminal arayüzü (CLI)** hem de tek dosyalı, bağımsız (framework'süz) **canlı web paneli** sunar.
 
 ## 📑 İçindekiler
 
@@ -36,10 +36,10 @@ NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) a�
 | 📈 **Canlı Ağ ve Trafik Gözlemi** | İndirme/yükleme hızlarını (Mbps), oturum toplam verisini, açık bağlantı sayısını ve modem/internet gecikmelerini (ping/ms) anlık grafiklerle izler. |
 | 🖥️ **Cihaz Keşfi ve Envanter** | Ağdaki cihazları IP, MAC, üretici (OUI), hostname ve tahmini cihaz türüyle listeler; kalıcı özel isim (alias) ve cihaz türü atamanıza olanak tanır. |
 | 🌐 **Ziyaret Edilen Siteler (DPI)** | DNS sorgularını, TLS SNI ve HTTP Host başlıklarını analiz eder; alt alan adlarını ve CDN gürültüsünü temizleyerek kullanıcıların hangi sitelere gittiğini eşleştirir. |
-| 🔍 **Derin Port, Sürüm, Banner ve CVE Analizi** | Seçilen IP için `nmap -sV` (kuruluysa) veya dahili **Active Probe** motoruyla port/durum/servis/sürüm/banner bilgisi toplar; tespit edilen sürüm veya servis adına göre NIST NVD API üzerinden CVE kayıtlarını panelde gösterir ve yama takibi (`logs/vulnerabilities.json`) yapmanıza yardımcı olur. |
+| 🔍 **Derin Port, Sürüm, Banner, Seri No ve CVE Analizi** | Seçilen IP için `nmap -sV` (kuruluysa) veya dahili **Active Probe** motoruyla port/durum/servis/sürüm/banner bilgisi toplar; **UPnP/SSDP cihaz XML'leri ve yaygın HTTP bilgi uç noktaları (ör. `/device.xml`, `/api/status`) üzerinden cihazın seri numarasını** otomatik tespit etmeye çalışır; tespit edilen sürüm veya servis adına göre NIST NVD API üzerinden CVE kayıtlarını panelde gösterir ve yama takibi (`logs/vulnerabilities.json`) yapmanıza yardımcı olur. |
 | 🧩 **Hibrit Cihaz Modları** | Her cihaz için **İzle (watch)**, **Yavaşlat (throttle)**, **Ağdan At (block)** veya **Normal** moduna geçiş; engelleme ARP zehirleme + TCP RST ile, kablosuz istemcilerde ayrıca 802.11 deauth paketleriyle desteklenir. |
 | 📡 **Sahte Wi-Fi ve Müdahale Laboratuvarı** | Bağlı istemci izleme (**Sahte Wi-Fi**) ve yayın yapılandırma (**Sahte Wi-Fi Yayını**) sekmeleri, hedef cihaz odak paneli, DNS sinkhole ile site engelleme, hız sınırlama, ağ bağlantısı kesme ve panel içi tanı terminali sunar. |
-| 📊 **Tüm Cihazlar Denetimi & Excel Çıktısı** | Sistem açıldığı andan itibaren ağa girip çıkan tüm cihazları tek butonla (**Tara**) sıralı şekilde derin tarar; **Özet**, **Tüm Cihazlar**, **Ziyaret Edilen Siteler** ve **Zafiyet ve Yama** sekmeli, grafikli Excel (`.xlsx`) raporu olarak indirir. |
+| 📊 **Tüm Cihazlar Denetimi & Excel Çıktısı** | Sistem açıldığı andan itibaren ağa girip çıkan tüm cihazları tek butonla (**Tara**) sıralı şekilde derin tarar; seri numarası dahil tüm bulgularla **Özet**, **Tüm Cihazlar**, **Ziyaret Edilen Siteler** ve **Zafiyet ve Yama** sekmeli, grafikli Excel (`.xlsx`) raporu olarak indirir. Tarama durumu artık `logs/full_audit_state.json` içine kalıcı olarak kaydedilir; program yeniden başlatılsa bile en son tamamlanan tarama sonuçları ve zaman damgası korunur. |
 | 🕶️ **Ağda Gizlenme & MAC Maskeleme** | Üst menüdeki **Ağda Gizlen** butonu, Windows Güvenlik Duvarı'nda geçici kurallarla ICMP (ping) yanıtlarını engeller; isteğe bağlı **MAC Maskele** seçeneği ile birlikte NetBIOS yayınını kapatır ve kapatıldığında/çıkışta tüm ayarları otomatik geri yükler. |
 | ⚡ **Wake-on-LAN** | Kayıtlı MAC adresine sihirli paket (magic packet) göndererek uyuyan cihazları uzaktan uyandırır. |
 
@@ -59,6 +59,7 @@ NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) a�
 ### 🎯 Cihaz Odak & Derin Analiz
 - Tek cihaz için 90 saniyelik trafik grafiği, aktivite zaman tüneli, bağlanılan harici IP'ler ve cihaz bazlı site engelleme (DNS sinkhole).
 - **Derin Port, Sürüm ve Banner Analizi** ile `PORT | STATE | SERVICE | VERSION` tablosu ve **CVE Ara** entegrasyonu (NIST NVD).
+- **Seri Numarası Tespiti:** UPnP/SSDP (M-SEARCH, 1900/UDP) ve HTTP cihaz bilgi uç noktaları (80/8080/5000) taranarak, bulunabiliyorsa cihazın seri numarası otomatik olarak çıkarılır ve cihaz kartında gösterilir.
 - **Cihaz Zafiyet & Yama Takibi:** CVE/risk kaydı ekleme, durum güncelleme, *Yamalandı* olarak işaretleme, kayıt silme ve CSV rapor indirme (`/api/export_vulns.csv`).
 
 ### 📶 Sahte Wi-Fi
@@ -81,9 +82,10 @@ NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) a�
 - Yeni cihaz katılımları, çevrimdışı/çevrimiçi durumları ve sistem/uyarı kayıtları (`logs/events.log`).
 
 ### 📋 Tüm Cihazlar & Excel
-- Oturum boyunca ağa giren ve çıkan tüm cihazların şu bilgilerle tek tek taranması (**Tara**): `IP`, `MAC`, cihaz adı/türü, üretici, `hostname`, ağ bölgesi, giriş-çıkış geçmişi, açık portlar, servis sürümleri, izleme/odak modu, hız/veri, siteler, harici IP'ler, engelli alan adları ve açık CVE sayısı.
+- Oturum boyunca ağa giren ve çıkan tüm cihazların şu bilgilerle tek tek taranması (**Tara**): `IP`, `MAC`, cihaz adı/türü, üretici, `hostname`, **seri numarası**, ağ bölgesi, giriş-çıkış geçmişi, açık portlar, servis sürümleri, izleme/odak modu, hız/veri, siteler, harici IP'ler, engelli alan adları ve açık CVE sayısı.
 - **Tümü**, **Aktif Ağda**, **Ayrılanlar**, **Sahte Wi-Fi** ve **Açık CVE'li** filtreleri, canlı arama ve tek tıkla kopyalama (`📋`).
-- Taramayı durdurma desteği ve tek tıkla çok sekmeli, grafikli Excel indirme (**Excel İndir** → `/api/export_session_audit.xlsx`, `openpyxl` gerektirir).
+- Taramayı durdurma desteği; tarama ilerlemesi ve son tamamlanan sonuçlar `logs/full_audit_state.json` dosyasında **kalıcı** olarak saklanır (panel/program yeniden açıldığında kaybolmaz).
+- Tek tıkla çok sekmeli, grafikli Excel indirme (**Excel İndir** → `/api/export_session_audit.xlsx`, `openpyxl` gerektirir); Excel çıktısındaki *Tüm Cihazlar* sekmesine **Seri No** sütunu eklendi.
 
 ### 🕶️ Ağda Gizlenme
 - Üst menüden tek tıkla **ICMP ping engelleme** (Windows Güvenlik Duvarı kuralı) ve isteğe bağlı **MAC maskeleme**.
@@ -106,6 +108,8 @@ NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) a�
 - **Nmap** *(İsteğe bağlı)*: Kuruluysa derin tarama otomatik olarak `nmap -sV` kullanır; kurulu değilse dahili **Active Probe** motoru devreye girer.
 
 > 🪟 Betik `os.name == "nt"` kontrolüyle Windows'a göre tasarlanmıştır (Sahte Wi-Fi, Windows Güvenlik Duvarı tabanlı gizlenme vb. özellikler Windows'a özgüdür).
+>
+> ℹ️ Seri numarası tespiti yalnızca cihazın UPnP/SSDP yanıtı veya ilgili HTTP uç noktalarından biri açıksa çalışır; bulunamazsa alan `-` olarak gösterilir. Bu, ek bir bağımlılık gerektirmez (yalnızca yerleşik `socket`/`urllib` kullanılır).
 
 ---
 
@@ -204,8 +208,8 @@ python net_monitor.py --no-web
 |---|---|
 | `/` | Web panelinin ana sayfasını (tek sayfalık arayüz) döner |
 | `/api/data` | Canlı trafik, cihaz ve ping metriklerini JSON olarak döner |
-| `/api/session_audit` | Oturum boyu cihaz envanterini ve tarama ilerleme durumunu JSON olarak döner |
-| `/api/export_session_audit.xlsx` | Çok sekmeli, grafikli Excel (`.xlsx`) tam denetim raporunu indirir |
+| `/api/session_audit` | Oturum boyu cihaz envanterini (seri no dahil) ve tarama ilerleme durumunu JSON olarak döner |
+| `/api/export_session_audit.xlsx` | Çok sekmeli, grafikli Excel (`.xlsx`) tam denetim raporunu indirir (artık *Seri No* sütunu dahil) |
 | `/api/export_devices.csv` | Cihaz envanterini CSV olarak indirir |
 | `/api/export_dns.csv` | Ziyaret edilen siteler (DNS/DPI) kayıtlarını CSV olarak indirir |
 | `/api/export_vulns.csv` | Zafiyet ve yama takip raporunu CSV olarak indirir |
@@ -216,7 +220,7 @@ python net_monitor.py --no-web
 |---|---|
 | `/api/device_mode` | Cihaz modunu değiştirir: `normal`, `watch` (izle), `throttle` (yavaşlat), `block` (ağdan at) |
 | `/api/deauth` | Hedef kablosuz istemciye 802.11 deauth paket patlaması gönderir |
-| `/api/deep_scan` | Seçilen IP için derin port/servis/sürüm/banner taraması başlatır |
+| `/api/deep_scan` | Seçilen IP için derin port/servis/sürüm/banner ve seri numarası taraması başlatır |
 | `/api/domain_block` | Cihaz bazlı alan adı engelleme ekler/kaldırır (DNS sinkhole) |
 | `/api/fake_wifi` | Sahte Wi-Fi yayınını `start` / `stop` eder veya durumunu döner |
 | `/api/device_alias` | Cihaza kalıcı özel isim (alias) atar |
@@ -226,7 +230,7 @@ python net_monitor.py --no-web
 | `/api/vulns` | Zafiyet kaydı `add` (ekle), `status` (durum güncelle) veya `delete` (sil) işlemleri |
 | `/api/term_exec` | Panel terminalinde izinli bir tanı komutunu çalıştırır |
 | `/api/term_cancel` | Çalışmakta olan terminal komutunu iptal eder |
-| `/api/session_audit/scan` | Tüm kayıtlı cihazlar için sıralı tam oturum derin taramasını başlatır |
+| `/api/session_audit/scan` | Tüm kayıtlı cihazlar için sıralı tam oturum derin taramasını (seri no dahil) başlatır |
 | `/api/session_audit/stop` | Devam eden tam oturum taramasını durdurur |
 | `/api/stealth` | Ağda gizlenme ve isteğe bağlı MAC maskeleme durumunu açar/kapatır |
 | `/api/scan_now` | Anlık ağ keşif taramasını tetikler |
@@ -241,6 +245,7 @@ python net_monitor.py --no-web
 |---|---|
 | `devices.json` | Cihazların IP/MAC adresleri |
 | `session_devices.json` | Ağa girip çıkan tüm cihazların kalıcı oturum ve tarama kaydı |
+| `full_audit_state.json` | Tam oturum taramasının son tamamlanma zamanı ve sonuçlarının kalıcı önbelleği (yeniden başlatmalar arasında korunur) |
 | `aliases.json` | Özel cihaz isimleri |
 | `vulnerabilities.json` | Zafiyet ve yama kayıtları |
 | `traffic_log.csv` | Trafik ölçümleri |
