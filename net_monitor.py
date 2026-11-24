@@ -1325,18 +1325,41 @@ class DeviceInspector:
         src_mode = src_info["mode"] if src_info else None
         dst_mode = dst_info["mode"] if dst_info else None
 
-        # Ağdan Atılan Cihaz İçin Agresif TCP RST + ICMP Unreachable
-        if (src_mode == "block" or dst_mode == "block") and pkt.haslayer(TCP):
-            tcp_l = pkt[TCP]
-            if not (tcp_l.flags & 0x04):
-                try:
-                    rst = IP(src=dst, dst=src) / TCP(
-                        sport=tcp_l.dport, dport=tcp_l.sport,
-                        seq=tcp_l.ack, ack=tcp_l.seq + 1, flags="RA"
-                    )
-                    send(rst, iface=self.iface)
-                except Exception:
-                    pass
+        # Ağdan Atılan Cihaz İçin Agresif Çift Yönlü TCP RST + QUIC/UDP Engelleme
+        if src_mode == "block" or dst_mode == "block":
+            try:
+                gw_m = (self._get_gw_mac() or "ff:ff:ff:ff:ff:ff").lower()
+                if pkt.haslayer(TCP):
+                    tcp_l = pkt[TCP]
+                    if not (tcp_l.flags & 0x04):
+                        # 1) Hedef/sunucu yönüne RST
+                        rst_to_src = (
+                            Ether(src=self.own_mac, dst=eth_src) /
+                            IP(src=dst, dst=src) /
+                            TCP(sport=tcp_l.dport, dport=tcp_l.sport,
+                                seq=tcp_l.ack, ack=tcp_l.seq + 1, flags="RA")
+                        )
+                        # 2) Karşı tarafa da RST
+                        rst_to_dst = (
+                            Ether(src=self.own_mac, dst=(gw_m if src_mode == "block" else eth_src)) /
+                            IP(src=src, dst=dst) /
+                            TCP(sport=tcp_l.sport, dport=tcp_l.dport,
+                                seq=tcp_l.seq, ack=tcp_l.ack + 1, flags="RA")
+                        )
+                        sendp([rst_to_src, rst_to_dst], iface=self.iface)
+                elif pkt.haslayer(UDP) and src_mode == "block":
+                    udp_l = pkt[UDP]
+                    if udp_l.dport in (443, 80, 53):
+                        icmp_unreach = (
+                            Ether(src=self.own_mac, dst=eth_src) /
+                            IP(src=dst, dst=src) /
+                            __import__("scapy.all", fromlist=["ICMP"]).ICMP(type=3, code=3) /
+                            IP(src=src, dst=dst, proto=17) /
+                            UDP(sport=udp_l.sport, dport=udp_l.dport)
+                        )
+                        sendp(icmp_unreach, iface=self.iface)
+            except Exception:
+                pass
             return
 
         # Hız Sınırlama (Throttle) Modu: Paketlerin %65'ini düşür ve TCP penceresini daralt
@@ -1453,10 +1476,10 @@ class DeviceInspector:
             has_pass = any(v["mode"] in ("watch", "throttle") for v in self.modes.values())
 
         if mode == "block":
-            set_ip_forwarding(has_pass)
-            set_fw_block(target_ip, True)
+            set_ip_forwarding(True)
+            set_fw_block(target_ip, False)
             self._send_spoof_burst(target_ip, clean_mac)
-            self._add_step(target_ip, "MODE", "Ağ Bağlantısı Kesildi", "ARP Spoof + Firewall + TCP RST")
+            self._add_step(target_ip, "MODE", "Ağ Bağlantısı Kesildi", "ARP Spoof + Çift Yönlü TCP RST + UDP/ICMP Drop")
             add_event("uyarı", f"LAB: {target_ip} cihazı ağdan atıldı!")
             return True, "Cihaz ağdan atıldı"
         elif mode == "throttle":
@@ -1576,7 +1599,7 @@ class DeviceInspector:
                         if not self._arp_err_logged:
                             self._arp_err_logged = True
                             add_event("uyarı", f"ARP döngü hatası: {e}")
-            self.stop_event.wait(0.25)
+            self.stop_event.wait(0.12)
 
 
 # ---------------------------------------------------------------- tarayıcı (Ana Ağ + Sahte Wi-Fi Ağı)
@@ -1937,6 +1960,64 @@ def export_vulns_csv():
     return buf.getvalue().encode("utf-8-sig")
 
 
+
+def exec_safe_diag_command(cmd_text):
+    """Panel içi tanı/doğrulama terminali için güvenli komut çalıştırıcı."""
+    raw = (cmd_text or "").strip()
+    if not raw:
+        return False, "Komut boş olamaz.", ""
+    if raw.lower() in ("help", "?"):
+        help_txt = (
+            "Kullanılabilir güvenli tanı komutları:\n"
+            "  help                          - Bu yardım metnini gösterir\n"
+            "  ipconfig / ifconfig           - Ağ arayüzü ve IP bilgilerini listeler\n"
+            "  arp -a                        - Yerel ARP önbelleğini gösterir\n"
+            "  netstat -ano                  - Aktif soket/bağlantıları listeler\n"
+            "  ping -n 2 <hedef>             - Hedef IP'ye kısa ping atar\n"
+            "  nmap -sV <hedef>              - Hedef IP üzerinde sürüm taraması yapar\n"
+            "  nmap --script vuln <hedef>    - Nmap NSE zafiyet tarama betiklerini çalıştırır\n"
+            "  systeminfo                    - Sistem sürüm ve derleme bilgisini gösterir"
+        )
+        return True, "Yardım gösterildi", help_txt
+
+    import shlex
+    try:
+        parts = shlex.split(raw, posix=not IS_WIN)
+    except Exception as e:
+        return False, f"Komut ayrıştırılamadı: {e}", ""
+    if not parts:
+        return False, "Komut boş olamaz.", ""
+
+    prog = os.path.basename(parts[0]).lower().removesuffix(".exe")
+    allowed = {"ping", "nmap", "arp", "netstat", "ipconfig", "ifconfig", "systeminfo"}
+    if prog not in allowed:
+        return False, f"Güvenlik kısıtı: '{prog}' komutu panel terminalinde izinli değil.", ""
+
+    if prog == "nmap":
+        nmap_bin = _find_nmap_bin()
+        if not nmap_bin:
+            return False, "Sistemde 'nmap' bulunamadı. Nmap kurulu olduğundan emin olun.", ""
+        parts[0] = nmap_bin
+
+    try:
+        proc = subprocess.run(
+            parts,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=35,
+            creationflags=NOWIN,
+        )
+        out = ((proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")).strip()
+        if len(out) > 16000:
+            out = out[:16000] + "\n... [Çıktı 16.000 karakterle sınırlandırıldı]"
+        return True, f"Çıkış kodu: {proc.returncode}", out or "(Çıktı boş)"
+    except subprocess.TimeoutExpired:
+        return False, "Komut zaman aşımına uğradı (35 sn).", ""
+    except Exception as e:
+        return False, f"Çalıştırma hatası: {e}", ""
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -2060,6 +2141,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200 if ok else 400, res, "application/json; charset=utf-8")
                 else:
                     self._send(400, b'{"ok":false,"msg":"Gecersiz islem"}', "application/json")
+            elif path == "/api/term_exec":
+                ok, msg, out = exec_safe_diag_command(payload.get("command", ""))
+                res = json.dumps({"ok": ok, "msg": msg, "output": out}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 400, res, "application/json; charset=utf-8")
             elif path == "/api/scan_now":
                 sc = CTX.get("scanner")
                 if sc and not sc.scanning:
@@ -2530,6 +2615,10 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span class="nav-label">Olay Günlüğü</span></span>
       <span class="nav-badge" id="navEvCount">0</span>
     </div>
+    <div class="nav-item" data-tab="terminal" tabindex="0" title="Panel Terminali">
+      <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="nav-label">Terminal</span></span>
+      <span class="nav-badge">CLI</span>
+    </div>
   </nav>
 
   <div class="sys-box">
@@ -2993,6 +3082,31 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <div class="feed" id="fullEventFeed" style="max-height:560px"></div>
     </div>
   </section>
+
+  <!-- TAB 8: PANEL TERMİNALİ -->
+  <section class="section" id="tab-terminal">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg> Panel İçi Tanı & Doğrulama Terminali</h2>
+          <div class="panel-hint">Ayrı pencere açmadan Nmap, ping, ARP ve ağ tanı komutlarını doğrudan panel içinden çalıştırın</div>
+        </div>
+        <div class="btn-group">
+          <button class="btn btn-ghost" onclick="runPresetTerm('help')">Yardım</button>
+          <button class="btn btn-ghost" onclick="runPresetTerm('arp -a')">ARP Tablosu</button>
+          <button class="btn btn-ghost" onclick="runPresetTerm('nmap -sV ' + (focusIp || (appData && appData.gateway) || '127.0.0.1'))">Nmap -sV</button>
+          <button class="btn btn-block" style="padding:6px 10px;font-size:11px" onclick="clearTermBox()">Temizle</button>
+        </div>
+      </div>
+
+      <div id="termOutput" class="mono" style="background:#050811;border:1px solid var(--border);border-radius:10px;padding:14px;height:390px;overflow-y:auto;white-space:pre-wrap;font-size:12px;line-height:1.55;color:#cbd5e1;margin-bottom:12px">NetGuard SOC Panel Terminali hazır. Komut yazıp Enter'a basın veya üstteki hazır butonları kullanın. (Yardım için: help)</div>
+
+      <form class="toolbar" style="margin-bottom:0" onsubmit="submitTermForm(event)">
+        <input class="search-input" id="termInput" placeholder="Komut girin (örn: nmap -sV 192.168.1.1, ping -n 2 8.8.8.8, arp -a, help)..." autocomplete="off">
+        <button class="btn btn-norm" type="submit" id="btnTermRun">▶ Çalıştır</button>
+      </form>
+    </div>
+  </section>
 </main>
 <div class="toast-stack" id="toastStack"></div>
 
@@ -3072,6 +3186,59 @@ $("focusSelect").onchange = (e) => {
   if ($("cveSearchBox")) { $("cveSearchBox").style.display = "none"; $("cveSearchBox").innerHTML = ""; }
   renderFocusPanel();
 };
+
+
+function appendTermLine(text, color = "#cbd5e1") {
+  const out = $("termOutput");
+  if (!out) return;
+  const line = document.createElement("div");
+  line.style.color = color;
+  line.style.marginBottom = "6px";
+  line.textContent = text;
+  out.appendChild(line);
+  out.scrollTop = out.scrollHeight;
+}
+
+function clearTermBox() {
+  const out = $("termOutput");
+  if (out) out.innerHTML = "";
+}
+
+async function execTermCommand(cmd) {
+  const trimmed = (cmd || "").trim();
+  if (!trimmed) return;
+  appendTermLine(`$ ${trimmed}`, "#38bdf8");
+  const btn = $("btnTermRun");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/term_exec", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({command: trimmed})
+    });
+    const res = await r.json();
+    if (res.output) appendTermLine(res.output, res.ok ? "#e2e8f0" : "#fb7185");
+    if (!res.ok && res.msg) appendTermLine(res.msg, "#fb7185");
+  } catch (e) {
+    appendTermLine("İstek hatası: " + e.message, "#fb7185");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function submitTermForm(e) {
+  e.preventDefault();
+  const inp = $("termInput");
+  if (!inp) return;
+  const cmd = inp.value;
+  inp.value = "";
+  execTermCommand(cmd);
+}
+
+function runPresetTerm(cmd) {
+  switchTab("terminal");
+  execTermCommand(cmd);
+}
 
 function toggleDnsPause() {
   dnsPaused = !dnsPaused;
