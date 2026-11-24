@@ -111,6 +111,7 @@ FULL_AUDIT_STATE = {
     "total": 0,
     "current_ip": "",
     "last_completed": None,
+    "cancel_requested": False,
     "results": [],
 }
 
@@ -2324,15 +2325,40 @@ def export_vulns_csv():
 
 
 
+TERM_ACTIVE_PROC = None
+TERM_LOCK = threading.Lock()
+TERM_CANCEL_FLAG = False
+
+
+def cancel_diag_command():
+    global TERM_ACTIVE_PROC, TERM_CANCEL_FLAG
+    with TERM_LOCK:
+        TERM_CANCEL_FLAG = True
+        proc = TERM_ACTIVE_PROC
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            return True, "Çalışan terminal komutu sonlandırıldı."
+        except Exception as e:
+            return False, f"Komut sonlandırılamadı: {e}"
+    return False, "Şu an çalışan bir komut yok."
+
+
 def exec_safe_diag_command(cmd_text):
     """Panel içi tanı/doğrulama terminali için güvenli komut çalıştırıcı."""
+    global TERM_ACTIVE_PROC, TERM_CANCEL_FLAG
     raw = (cmd_text or "").strip()
     if not raw:
         return False, "Komut boş olamaz.", ""
-    if raw.lower() in ("help", "?"):
+
+    low = raw.lower()
+    if low in ("help", "?"):
         help_txt = (
             "Kullanılabilir güvenli tanı komutları:\n"
             "  help                          - Bu yardım metnini gösterir\n"
+            "  status                        - Arayüz, alt ağ, modem, sahte Wi-Fi ve gizlilik özeti\n"
+            "  dns [filtre]                  - Son ziyaret edilen siteleri listeler\n"
+            "  vulns                         - Kayıtlı zafiyet ve yama durumlarını listeler\n"
             "  ipconfig / ifconfig           - Ağ arayüzü ve IP bilgilerini listeler\n"
             "  arp -a                        - Yerel ARP önbelleğini gösterir\n"
             "  netstat -ano                  - Aktif soket/bağlantıları listeler\n"
@@ -2342,6 +2368,39 @@ def exec_safe_diag_command(cmd_text):
             "  systeminfo                    - Sistem sürüm ve derleme bilgisini gösterir"
         )
         return True, "Yardım gösterildi", help_txt
+
+    if low == "status":
+        sc = CTX.get("scanner")
+        tr = CTX.get("traffic")
+        fw = CTX.get("fake_wifi")
+        st_info = STEALTH_STATE if "STEALTH_STATE" in globals() else {}
+        lines = [
+            f"Arayüz       : {tr.iface if tr else '-'}",
+            f"Alt Ağ       : {sc.net if sc else '-'}",
+            f"Modem (GW)   : {sc.gateway if sc else '-'}",
+            f"Bu PC (IP)   : {sc.own_ip if sc else '-'}",
+            f"Kayıtlı Cihaz: {len(sc.devices) if sc else 0} (Aktif: {sum(1 for d in (sc.devices if sc else []) if d.get('active'))})",
+            f"Sahte Wi-Fi  : {'Aktif (' + str(fw.ssid) + ')' if (fw and fw.active) else 'Kapalı'}",
+            f"Gizli Mod    : {'Aktif' if st_info.get('enabled') else 'Kapalı'}",
+        ]
+        return True, "Sistem durumu listelendi", "\n".join(lines)
+
+    if low == "dns" or low.startswith("dns "):
+        flt = raw[3:].strip().lower()
+        items = [s for s in list(DNS_LOGS) if not s.get("is_noise")]
+        if flt:
+            items = [s for s in items if flt in f"{s.get('ip','')} {s.get('site','')} {s.get('brand','')} {s.get('device_name','')}".lower()]
+        if not items:
+            return True, "DNS kaydı bulunamadı", "(Kayıtlı site erişimi bulunamadı)"
+        out_l = [f"{s.get('time','')}  {s.get('ip',''):<15} {s.get('site',''):<24} [{s.get('proto','')}]" for s in items[:30]]
+        return True, f"{len(out_l)} site kaydı gösterildi", "\n".join(out_l)
+
+    if low == "vulns":
+        v_items = load_vulns()
+        if not v_items:
+            return True, "Zafiyet kaydı yok", "(Kayıtlı zafiyet/yama bulunamadı)"
+        out_l = [f"{v.get('ip',''):<15} {v.get('cve',''):<16} {v.get('severity',''):<8} {v.get('status',''):<10} {v.get('note','')}" for v in v_items[:30]]
+        return True, f"{len(out_l)} zafiyet kaydı gösterildi", "\n".join(out_l)
 
     import shlex
     try:
@@ -2362,25 +2421,46 @@ def exec_safe_diag_command(cmd_text):
             return False, "Sistemde 'nmap' bulunamadı. Nmap kurulu olduğundan emin olun.", ""
         parts[0] = nmap_bin
 
+    t_start = time.monotonic()
+    with TERM_LOCK:
+        TERM_CANCEL_FLAG = False
+        TERM_ACTIVE_PROC = None
+
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             parts,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             errors="replace",
-            timeout=35,
             creationflags=NOWIN,
         )
-        out = ((proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")).strip()
-        if len(out) > 16000:
-            out = out[:16000] + "\n... [Çıktı 16.000 karakterle sınırlandırıldı]"
-        return True, f"Çıkış kodu: {proc.returncode}", out or "(Çıktı boş)"
+        with TERM_LOCK:
+            TERM_ACTIVE_PROC = proc
+        stdout_s, stderr_s = proc.communicate(timeout=40)
+        elapsed = time.monotonic() - t_start
+        with TERM_LOCK:
+            was_cancelled = TERM_CANCEL_FLAG
+            TERM_ACTIVE_PROC = None
+        out = ((stdout_s or "") + (("\n" + stderr_s) if stderr_s else "")).strip()
+        if len(out) > 18000:
+            out = out[:18000] + "\n... [Çıktı 18.000 karakterle sınırlandırıldı]"
+        status_msg = f"Durduruldu ({elapsed:.1f} sn)" if was_cancelled else f"Çıkış: {proc.returncode} ({elapsed:.1f} sn)"
+        return (not was_cancelled), status_msg, out or "(Çıktı boş)"
     except subprocess.TimeoutExpired:
-        return False, "Komut zaman aşımına uğradı (35 sn).", ""
+        with TERM_LOCK:
+            p_cur = TERM_ACTIVE_PROC
+            TERM_ACTIVE_PROC = None
+        if p_cur and p_cur.poll() is None:
+            try:
+                p_cur.kill()
+            except Exception:
+                pass
+        return False, "Komut zaman aşımına uğradı (40 sn).", ""
     except Exception as e:
+        with TERM_LOCK:
+            TERM_ACTIVE_PROC = None
         return False, f"Çalıştırma hatası: {e}", ""
-
-
 
 
 def _collect_port_versions_for_ip(ip):
@@ -2499,6 +2579,15 @@ def _build_session_audit_rows():
     return rows
 
 
+def stop_full_session_audit():
+    """Çalışan tam ağ denetimini durdurur."""
+    if not FULL_AUDIT_STATE.get("running"):
+        return False, "Şu an çalışan bir tarama yok"
+    FULL_AUDIT_STATE["cancel_requested"] = True
+    add_event("uyarı", "Tam Ağ Denetimi kullanıcı tarafından durduruluyor...")
+    return True, "Tarama durduruluyor..."
+
+
 def run_full_session_audit():
     """Sistem açılışından beri görülen TÜM cihazları sırayla derinlemesine tarar."""
     if FULL_AUDIT_STATE.get("running"):
@@ -2511,14 +2600,19 @@ def run_full_session_audit():
         "progress": 0,
         "total": len(targets),
         "current_ip": "",
-        "results": [],
+        "cancel_requested": False,
+        "results": list(FULL_AUDIT_STATE.get("results") or []),
     })
     add_event("bilgi", f"Tam Ağ Denetimi başlatıldı: {len(targets)} cihaz tek tek taranacak")
 
     def _worker():
         scanned = []
+        was_cancelled = False
         try:
             for idx, item in enumerate(targets, start=1):
+                if FULL_AUDIT_STATE.get("cancel_requested"):
+                    was_cancelled = True
+                    break
                 ip = item["ip"]
                 FULL_AUDIT_STATE["current_ip"] = ip
                 FULL_AUDIT_STATE["progress"] = idx - 1
@@ -2531,6 +2625,9 @@ def run_full_session_audit():
                         "ping_ms": item.get("ping_ms"),
                         "hostname": item.get("hostname", ""),
                     }
+                if FULL_AUDIT_STATE.get("cancel_requested"):
+                    was_cancelled = True
+                    break
                 entry = {
                     **item,
                     "ports": info["ports_str"],
@@ -2549,9 +2646,13 @@ def run_full_session_audit():
                 FULL_AUDIT_STATE["progress"] = idx
         finally:
             FULL_AUDIT_STATE["running"] = False
+            FULL_AUDIT_STATE["cancel_requested"] = False
             FULL_AUDIT_STATE["current_ip"] = ""
             FULL_AUDIT_STATE["last_completed"] = datetime.now().strftime("%H:%M:%S")
-            add_event("bilgi", f"Tam Ağ Denetimi tamamlandı ({len(scanned)} cihaz tarandı)")
+            if was_cancelled:
+                add_event("uyarı", f"Tam Ağ Denetimi durduruldu ({len(scanned)} cihaz tarandı)")
+            else:
+                add_event("bilgi", f"Tam Ağ Denetimi tamamlandı ({len(scanned)} cihaz tarandı)")
 
     threading.Thread(target=_worker, daemon=True).start()
     return True, f"{len(targets)} cihaz için tarama başlatıldı"
@@ -2633,57 +2734,98 @@ def _build_minimal_xlsx(sheets_data):
     return out.getvalue()
 
 
-def _style_sheet(ws, headers, rows_2d, center_cols=None, num_formats=None, add_filter=True):
+def _style_sheet(ws, headers, rows_2d, center_cols=None, num_formats=None, add_filter=True, title_text=None, subtitle_text=None):
     center_cols = set(center_cols or ())
     num_formats = num_formats or {}
     ws.views.sheetView[0].showGridLines = True
 
-    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
-    header_font = Font(name="Calibri", size=11, bold=True, color="F8FAFC")
-    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-    white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
-    thin_side = Side(style="thin", color="CBD5E1")
+    navy_fill   = PatternFill(start_color="1B2A4A", end_color="1B2A4A", fill_type="solid")
+    hdr_fill    = PatternFill(start_color="2C3E50", end_color="2C3E50", fill_type="solid")
+    zebra_fill  = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+    white_fill  = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
+
+    font_banner = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    font_sub    = Font(name="Calibri", size=10, italic=True, color="E2E8F0")
+    font_hdr    = Font(name="Calibri", size=10.5, bold=True, color="FFFFFF")
+    font_body   = Font(name="Calibri", size=10, bold=False, color="1E293B")
+    font_bold   = Font(name="Calibri", size=10, bold=True, color="0F172A")
+    font_mono   = Font(name="Consolas", size=10, bold=False, color="0F172A")
+
+    thin_side   = Side(style="thin", color="CBD5E1")
+    med_navy    = Side(style="medium", color="1B2A4A")
+
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    hdr_border  = Border(left=thin_side, right=thin_side, top=med_navy, bottom=med_navy)
 
-    ws.append(headers)
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
+    n_cols = max(1, len(headers))
+    start_row = 1
+
+    if title_text:
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=n_cols)
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=n_cols)
+        t_cell = ws.cell(row=1, column=1, value=title_text)
+        s_cell = ws.cell(row=2, column=1, value=subtitle_text or "")
+        t_cell.font = font_banner
+        s_cell.font = font_sub
+        t_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        s_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        for r_i in (1, 2):
+            for c_i in range(1, n_cols + 1):
+                ws.cell(row=r_i, column=c_i).fill = navy_fill
+        ws.row_dimensions[1].height = 27
+        ws.row_dimensions[2].height = 19
+        ws.row_dimensions[3].height = 8
+        start_row = 4
+
+    ws.row_dimensions[start_row].height = 25
+    for col_idx, h_title in enumerate(headers, start=1):
+        cell = ws.cell(row=start_row, column=col_idx, value=h_title)
+        cell.fill = hdr_fill
+        cell.font = font_hdr
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = cell_border
-    ws.row_dimensions[1].height = 28
-    ws.freeze_panes = "A2"
+        cell.border = hdr_border
 
-    for r_idx, vals in enumerate(rows_2d, start=2):
-        ws.append(vals)
+    data_start = start_row + 1
+    mono_cols = {1, 4, 6, 11, 13, 14, 15, 16, 19, 21, 22, 23, 24} if n_cols >= 20 else set()
+
+    for idx_offset, vals in enumerate(rows_2d):
+        r_idx = data_start + idx_offset
         ws.row_dimensions[r_idx].height = 22
-        row_fill = zebra_fill if r_idx % 2 == 1 else white_fill
-        for c_idx in range(1, len(headers) + 1):
-            c = ws.cell(row=r_idx, column=c_idx)
+        rf = zebra_fill if r_idx % 2 == 0 else white_fill
+        for c_idx, val in enumerate(vals, start=1):
+            c = ws.cell(row=r_idx, column=c_idx, value=val)
             c.border = cell_border
-            c.font = Font(name="Calibri", size=10.5, color="0F172A")
-            c.fill = row_fill
-            if c_idx in num_formats:
+            c.fill = rf
+            if c_idx == 2 and n_cols >= 20:
+                c.font = font_bold
+            elif c_idx in mono_cols:
+                c.font = font_mono
+            else:
+                c.font = font_body
+            if c_idx in num_formats and isinstance(val, (int, float)):
                 c.number_format = num_formats[c_idx]
             if c_idx in center_cols:
                 c.alignment = Alignment(horizontal="center", vertical="center")
             else:
                 c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
+    last_data_row = max(data_start, data_start + len(rows_2d) - 1)
+    freeze_col = "C" if n_cols >= 20 else "A"
+    ws.freeze_panes = f"{freeze_col}{data_start}"
+
     if add_filter and len(headers) > 0:
         last_col_let = _col_name(len(headers))
-        last_row_num = max(2, len(rows_2d) + 1)
-        ws.auto_filter.ref = f"A1:{last_col_let}{last_row_num}"
+        ws.auto_filter.ref = f"A{start_row}:{last_col_let}{last_data_row}"
 
-    for col_cells in ws.columns:
-        col_letter = col_cells[0].column_letter
-        max_len = max(len(str(cell.value or "")) for cell in col_cells)
+    for c_idx in range(1, n_cols + 1):
+        col_letter = _col_name(c_idx)
+        vals_len = [len(str(ws.cell(row=r_i, column=c_idx).value or "")) for r_i in range(start_row, last_data_row + 1)]
+        max_len = max(vals_len) if vals_len else 12
         ws.column_dimensions[col_letter].width = min(44, max(14, max_len + 4))
 
 
 def export_session_audit_xlsx():
-    """Tüm cihazları, özet metrikleri, ziyaret edilen siteleri ve CVE kayıtlarını düzenli Excel (.xlsx) olarak üretir."""
+    """Tüm cihazları, özet metrikleri, ziyaret edilen siteleri ve CVE kayıtlarını yüksek okunurluklu Excel (.xlsx) olarak üretir."""
     rows = _build_session_audit_rows()
     headers = [
         "IP Adresi", "Cihaz Adı", "Cihaz Türü", "MAC Adresi", "Üretici",
@@ -2734,55 +2876,81 @@ def export_session_audit_xlsx():
     if HAS_OPENPYXL:
         wb = openpyxl.Workbook()
 
-        # 1. Özet & Grafik Sekmesi
         ws_sum = wb.active
         ws_sum.title = "Özet"
-        n_rows = max(2, len(dev_2d) + 1)
+        data_start = 5
+        last_r = max(data_start, data_start + len(dev_2d) - 1)
         sum_rows = [
             ["Rapor Zamanı", datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
-            ["Toplam Kayıtlı Cihaz", f"=COUNTA('Tüm Cihazlar'!A2:A{n_rows})"],
-            ["Şu An Ağda Aktif Cihaz", f"=COUNTIF('Tüm Cihazlar'!H2:H{n_rows},\"*Aktif*\")"],
-            ["Sahte Wi-Fi Cihazı", f"=COUNTIF('Tüm Cihazlar'!G2:G{n_rows},\"*Sahte Wi-Fi*\")"],
-            ["Toplam Veri (Bayt)", f"=SUM('Tüm Cihazlar'!P2:P{n_rows})"],
-            ["Toplam Açık CVE", f"=SUM('Tüm Cihazlar'!U2:U{n_rows})"],
+            ["Toplam Kayıtlı Cihaz", f"=COUNTA('Tüm Cihazlar'!A{data_start}:A{last_r})"],
+            ["Şu An Ağda Aktif Cihaz", f"=COUNTIF('Tüm Cihazlar'!H{data_start}:H{last_r},\"*Aktif*\")"],
+            ["Sahte Wi-Fi Cihazı", f"=COUNTIF('Tüm Cihazlar'!G{data_start}:G{last_r},\"*Sahte Wi-Fi*\")"],
+            ["Toplam Veri (Bayt)", f"=SUM('Tüm Cihazlar'!P{data_start}:P{last_r})"],
+            ["Toplam Açık CVE", f"=SUM('Tüm Cihazlar'!U{data_start}:U{last_r})"],
         ]
-        _style_sheet(ws_sum, ["Metrik", "Değer"], sum_rows, center_cols={2}, add_filter=False)
-        ws_sum["B6"].number_format = "#,##0"
-        ws_sum["B7"].number_format = "#,##0"
-
-        # 2. Tüm Cihazlar Sekmesi
-        ws_dev = wb.create_sheet(title="Tüm Cihazlar")
         _style_sheet(
-            ws_dev,
-            headers,
-            dev_2d,
-            center_cols={1, 4, 8, 13, 14, 15, 16, 21},
-            num_formats={14: "0.0", 15: "0.0", 16: "#,##0", 21: "#,##0"}
+            ws_sum, ["Metrik", "Değer"], sum_rows,
+            center_cols={2}, add_filter=False,
+            title_text="NETGUARD SOC v5.0 — DENETİM ÖZETİ",
+            subtitle_text="Oturum geneli cihaz, trafik ve zafiyet metrikleri"
         )
+        ws_sum[f"B{data_start + 4}"].number_format = "#,##0"
+        ws_sum[f"B{data_start + 5}"].number_format = "#,##0"
+
+        ws_dev_tmp = wb.create_sheet(title="Tüm Cihazlar")
         if len(dev_2d) > 0:
+            _style_sheet(
+                ws_dev_tmp, headers, dev_2d,
+                center_cols={1, 4, 8, 10, 13, 14, 15, 16, 21, 22, 23, 24},
+                num_formats={14: "0.0", 15: "0.0", 16: "#,##0", 21: "#,##0"},
+                title_text="TÜM CİHAZLAR — AĞ VE SERVİS ENVANTERİ",
+                subtitle_text="Ağa giren ve çıkan tüm cihazların port, sürüm, trafik, site ve CVE detayları"
+            )
             green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
-            green_font = Font(name="Calibri", size=10.5, bold=True, color="166534")
-            ws_dev.conditional_formatting.add(
-                f"H2:H{len(dev_2d) + 1}",
+            green_font = Font(name="Calibri", size=10, bold=True, color="166534")
+            ws_dev_tmp.conditional_formatting.add(
+                f"H{data_start}:H{last_r}",
                 CellIsRule(operator="containsText", formula=['"Aktif"'], fill=green_fill, font=green_font)
             )
+            dv_st = DataValidation(type="list", formula1='"Ağda (Aktif),Ağdan Çıktı / Pasif"', allow_blank=True)
+            ws_dev_tmp.add_data_validation(dv_st)
+            dv_st.add(f"H{data_start}:H{last_r}")
 
-        # 3. Ziyaret Edilen Siteler
+            ch = BarChart()
+            ch.type = "col"
+            ch.title = "Cihaz Bazlı Toplam Veri (Bayt)"
+            ch.add_data(Reference(ws_dev_tmp, min_col=16, min_row=data_start - 1, max_row=last_r), titles_from_data=True)
+            ch.set_categories(Reference(ws_dev_tmp, min_col=2, min_row=data_start, max_row=last_r))
+            ch.legend = None
+            ch.width = 18
+            ch.height = 9.5
+            ws_sum.add_chart(ch, "A13")
+        else:
+            _style_sheet(
+                ws_dev_tmp, headers, dev_2d,
+                center_cols={1, 4, 8, 10, 13, 14, 15, 16, 21, 22, 23, 24},
+                title_text="TÜM CİHAZLAR — AĞ VE SERVİS ENVANTERİ",
+                subtitle_text="Henüz cihaz kaydı bulunmuyor"
+            )
+
         ws_dns = wb.create_sheet(title="Ziyaret Edilen Siteler")
         _style_sheet(
             ws_dns,
             ["Saat", "IP Adresi", "Cihaz", "Site", "Platform", "Ham Alan Adı", "Durum/Protokol"],
             dns_2d,
-            center_cols={1, 2, 7}
+            center_cols={1, 2, 7},
+            title_text="ZİYARET EDİLEN SİTELER",
+            subtitle_text="DPI / DNS / TLS SNI üzerinden sadeleştirilmiş site erişimleri"
         )
 
-        # 4. Zafiyet ve Yama
         ws_v = wb.create_sheet(title="Zafiyet ve Yama")
         _style_sheet(
             ws_v,
             ["Tarih", "IP", "MAC", "Port", "Servis", "Sürüm", "CVE", "Risk", "Durum", "Not"],
             v_2d,
-            center_cols={2, 4, 7, 8, 9}
+            center_cols={2, 4, 7, 8, 9},
+            title_text="ZAFİYET VE YAMA TAKİBİ",
+            subtitle_text="Tespit edilen CVE kayıtları, risk seviyeleri ve yama durumları"
         )
 
         out_buf = io.BytesIO()
@@ -3049,10 +3217,18 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg, out = exec_safe_diag_command(payload.get("command", ""))
                 res = json.dumps({"ok": ok, "msg": msg, "output": out}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+            elif path == "/api/term_cancel":
+                ok, msg = cancel_diag_command()
+                res = json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 400, res, "application/json; charset=utf-8")
             elif path == "/api/session_audit/scan":
                 ok, msg = run_full_session_audit()
                 res = json.dumps({"ok": ok, "msg": msg, "state": FULL_AUDIT_STATE}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 409, res, "application/json; charset=utf-8")
+            elif path == "/api/session_audit/stop":
+                ok, msg = stop_full_session_audit()
+                res = json.dumps({"ok": ok, "msg": msg, "state": FULL_AUDIT_STATE}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 400, res, "application/json; charset=utf-8")
             elif path == "/api/stealth":
                 enable_flag = bool(payload.get("enable", False))
                 spoof_flag = bool(payload.get("spoof_mac", False))
@@ -4058,6 +4234,7 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
         </div>
         <div class="btn-group">
           <button class="btn btn-watch" id="btnAuditScanAll" onclick="startAuditScanAll()"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg> Tara</button>
+          <button class="btn btn-block" id="btnAuditStopAll" onclick="stopAuditScanAll()" style="display:none"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg> Taramayı Durdur</button>
           <a class="btn btn-norm" id="btnAuditExcel" href="/api/export_session_audit.xlsx"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Excel İndir</a>
         </div>
       </div>
@@ -4101,20 +4278,30 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <div class="panel-head">
         <div>
           <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg> Panel İçi Tanı & Doğrulama Terminali</h2>
-          <div class="panel-hint">Ayrı pencere açmadan Nmap, ping, ARP ve ağ tanı komutlarını doğrudan panel içinden çalıştırın</div>
+          <div class="panel-hint">Ağ durumu, DNS/CVE kayıtları, Nmap, ping ve ARP komutlarını geçmiş (↑/↓) ve hedef seçici ile çalıştırın</div>
         </div>
         <div class="btn-group">
-          <button class="btn btn-ghost" onclick="runPresetTerm('help')">Yardım</button>
-          <button class="btn btn-ghost" onclick="runPresetTerm('arp -a')">ARP Tablosu</button>
-          <button class="btn btn-ghost" onclick="runPresetTerm('nmap -sV ' + (focusIp || (appData && appData.gateway) || '127.0.0.1'))">Nmap -sV</button>
+          <select class="dev-select" id="termTargetSelect" style="min-width:190px;max-width:240px;padding:6px 10px;font-size:11.5px" onchange="applyTermTarget()">
+            <option value="">Hedef IP Seç...</option>
+          </select>
+          <button class="btn btn-ghost" onclick="runPresetTerm('status')">Durum</button>
+          <button class="btn btn-ghost" onclick="runPresetTerm('arp -a')">ARP</button>
+          <button class="btn btn-ghost" onclick="runPresetTerm('nmap -sV ' + (getTermTargetIp() || '127.0.0.1'))">Nmap -sV</button>
+          <button class="btn btn-ghost" onclick="copyTermBox()">Kopyala</button>
+          <button class="btn btn-block" id="btnTermCancel" onclick="cancelTermCmd()" style="display:none;padding:6px 10px;font-size:11px">⏹ Durdur</button>
           <button class="btn btn-block" style="padding:6px 10px;font-size:11px" onclick="clearTermBox()">Temizle</button>
         </div>
       </div>
 
-      <div id="termOutput" class="mono" style="background:#050811;border:1px solid var(--border);border-radius:10px;padding:14px;height:390px;overflow-y:auto;white-space:pre-wrap;font-size:12px;line-height:1.55;color:#cbd5e1;margin-bottom:12px">NetGuard SOC Panel Terminali hazır. Komut yazıp Enter'a basın veya üstteki hazır butonları kullanın. (Yardım için: help)</div>
+      <div class="toolbar" style="margin-bottom:10px">
+        <input class="search-input" id="termFilterInput" style="max-width:280px;padding:7px 12px 7px 34px;font-size:12px" placeholder="Çıktı içinde ara..." oninput="filterTermOutput()">
+        <span class="dev-count-hint" id="termHistoryHint">Geçmiş: ↑ / ↓</span>
+      </div>
+
+      <div id="termOutput" class="mono" style="background:#050811;border:1px solid var(--border);border-radius:10px;padding:14px;height:390px;overflow-y:auto;white-space:pre-wrap;font-size:12px;line-height:1.55;color:#cbd5e1;margin-bottom:12px">NetGuard SOC Panel Terminali v2 hazır. Komut yazıp Enter'a basın, ↑/↓ ile geçmişte gezin veya üstteki hızlı komutları kullanın. (Yardım: help)</div>
 
       <form class="toolbar" style="margin-bottom:0" onsubmit="submitTermForm(event)">
-        <input class="search-input" id="termInput" placeholder="Komut girin (örn: nmap -sV 192.168.1.1, ping -n 2 8.8.8.8, arp -a, help)..." autocomplete="off">
+        <input class="search-input" id="termInput" placeholder="Komut girin (örn: status, nmap -sV 192.168.1.1, dns, vulns, ping -n 2 8.8.8.8, help)..." autocomplete="off">
         <button class="btn btn-norm" type="submit" id="btnTermRun">▶ Çalıştır</button>
       </form>
     </div>
@@ -4203,14 +4390,79 @@ $("focusSelect").onchange = (e) => {
 };
 
 
+const termCmdHistory = [];
+let termHistIdx = -1;
+
+function getTermTargetIp() {
+  const sel = $("termTargetSelect");
+  if (sel && sel.value) return sel.value;
+  return focusIp || (appData && appData.gateway) || "";
+}
+
+function syncTermTargets() {
+  const sel = $("termTargetSelect");
+  if (!sel || !appData) return;
+  const prev = sel.value || focusIp || "";
+  const opts = ['<option value="">Hedef IP Seç...</option>'];
+  if (appData.gateway) opts.push(`<option value="${escHtml(appData.gateway)}" ${prev === appData.gateway ? "selected" : ""}>Modem (${escHtml(appData.gateway)})</option>`);
+  if (appData.own_ip) opts.push(`<option value="${escHtml(appData.own_ip)}" ${prev === appData.own_ip ? "selected" : ""}>Bu PC (${escHtml(appData.own_ip)})</option>`);
+  (appData.devices || []).forEach(d => {
+    if (d.ip !== appData.gateway && d.ip !== appData.own_ip) {
+      opts.push(`<option value="${escHtml(d.ip)}" ${prev === d.ip ? "selected" : ""}>${escHtml(d.ip)} · ${escHtml(d.display_name)}</option>`);
+    }
+  });
+  sel.innerHTML = opts.join("");
+}
+
+function applyTermTarget() {
+  const ip = getTermTargetIp();
+  const inp = $("termInput");
+  if (ip && inp) {
+    if (!inp.value.trim()) inp.value = "nmap -sV " + ip;
+    else inp.value = inp.value.trim().replace(/(\d+\.\d+\.\d+\.\d+)$/, ip);
+    inp.focus();
+  }
+}
+
+function filterTermOutput() {
+  const q = ($("termFilterInput") ? $("termFilterInput").value : "").trim().toLowerCase();
+  const out = $("termOutput");
+  if (!out) return;
+  out.querySelectorAll(".t-entry").forEach(el => {
+    const txt = (el.textContent || "").toLowerCase();
+    el.style.display = (!q || txt.includes(q)) ? "block" : "none";
+  });
+}
+
+function copyTermBox() {
+  const out = $("termOutput");
+  if (!out) return;
+  const txt = out.innerText || "";
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => showToast("Terminal çıktısı kopyalandı", "ok")).catch(() => {});
+  }
+}
+
+async function cancelTermCmd() {
+  try {
+    const r = await fetch("/api/term_cancel", {method: "POST"});
+    const res = await r.json();
+    showToast(res.msg || "Komut durduruldu", res.ok ? "ok" : "info");
+  } catch (e) {}
+}
+
 function appendTermLine(text, color = "#cbd5e1") {
   const out = $("termOutput");
   if (!out) return;
   const line = document.createElement("div");
+  line.className = "t-entry";
   line.style.color = color;
-  line.style.marginBottom = "6px";
+  line.style.marginBottom = "8px";
+  line.style.paddingBottom = "6px";
+  line.style.borderBottom = "1px solid rgba(148,163,184,0.08)";
   line.textContent = text;
   out.appendChild(line);
+  filterTermOutput();
   out.scrollTop = out.scrollHeight;
 }
 
@@ -4222,9 +4474,21 @@ function clearTermBox() {
 async function execTermCommand(cmd) {
   const trimmed = (cmd || "").trim();
   if (!trimmed) return;
-  appendTermLine(`$ ${trimmed}`, "#38bdf8");
+  if (trimmed.toLowerCase() === "clear") {
+    clearTermBox();
+    return;
+  }
+  if (!termCmdHistory.length || termCmdHistory[termCmdHistory.length - 1] !== trimmed) {
+    termCmdHistory.push(trimmed);
+  }
+  termHistIdx = termCmdHistory.length;
+  const nowStr = new Date().toLocaleTimeString("tr-TR", {hour12: false});
+  appendTermLine(`[${nowStr}] $ ${trimmed}`, "#38bdf8");
+
   const btn = $("btnTermRun");
+  const stopBtn = $("btnTermCancel");
   if (btn) btn.disabled = true;
+  if (stopBtn) stopBtn.style.display = "inline-flex";
   try {
     const r = await fetch("/api/term_exec", {
       method: "POST",
@@ -4234,10 +4498,12 @@ async function execTermCommand(cmd) {
     const res = await r.json();
     if (res.output) appendTermLine(res.output, res.ok ? "#e2e8f0" : "#fb7185");
     if (!res.ok && res.msg) appendTermLine(res.msg, "#fb7185");
+    else if (res.msg) appendTermLine(`✓ ${res.msg}`, "#34d399");
   } catch (e) {
     appendTermLine("İstek hatası: " + e.message, "#fb7185");
   } finally {
     if (btn) btn.disabled = false;
+    if (stopBtn) stopBtn.style.display = "none";
   }
 }
 
@@ -6342,6 +6608,21 @@ async function startAuditScanAll() {
   }
 }
 
+async function stopAuditScanAll() {
+  const stopBtn = $("btnAuditStopAll");
+  if (stopBtn) stopBtn.disabled = true;
+  try {
+    const r = await fetch("/api/session_audit/stop", {method: "POST"});
+    const res = await r.json();
+    showToast(res.msg || "Tarama durduruluyor", res.ok ? "ok" : "err");
+    await fetchSessionAudit();
+  } catch (e) {
+    showToast("Tarama durdurulamadı: " + e.message, "err");
+  } finally {
+    if (stopBtn) stopBtn.disabled = false;
+  }
+}
+
 let currentAuditFilter = "all";
 
 function setAuditFilter(mode, el) {
@@ -6384,11 +6665,16 @@ function renderAuditTab() {
   const curIp = auditData.current_ip || "";
 
   const btn = $("btnAuditScanAll");
+  const stopBtn = $("btnAuditStopAll");
   if (btn) {
     btn.disabled = running;
     btn.innerHTML = running
       ? `⏳ Taranıyor (${prog}/${tot})...`
       : `${UI_ICONS.search} Tara`;
+  }
+  if (stopBtn) {
+    stopBtn.style.display = running ? "inline-flex" : "none";
+    stopBtn.disabled = !running;
   }
 
   if ($("auditStatusText")) {
@@ -6550,6 +6836,7 @@ async function update() {
     $("kpiTot").textContent = "↓ " + fmtB(t.total_down);
     $("kpiTotSub").textContent = `↑ ${fmtB(t.total_up)} · Açık bağlantı: ${t.connections ?? 0}`;
 
+    syncTermTargets();
     renderOverviewWidgets();
     renderNetworkDensity();
     renderDevices();
@@ -6576,6 +6863,20 @@ async function update() {
 }
 
 $("devSearch").addEventListener("input", renderDevices);
+if ($("termInput")) {
+  $("termInput").addEventListener("keydown", (e) => {
+    if (!termCmdHistory.length) return;
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      termHistIdx = Math.max(0, termHistIdx - 1);
+      $("termInput").value = termCmdHistory[termHistIdx] || "";
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      termHistIdx = Math.min(termCmdHistory.length, termHistIdx + 1);
+      $("termInput").value = termCmdHistory[termHistIdx] || "";
+    }
+  });
+}
 if ($("auditSearch")) $("auditSearch").addEventListener("input", renderAuditTab);
 $("dnsSearch").addEventListener("input", renderFeeds);
 $("fcSiteFilter").addEventListener("input", renderFocusPanel);
