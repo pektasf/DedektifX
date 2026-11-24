@@ -6,9 +6,13 @@ Hız Sınırlama (QoS), Hibrit Ağdan Atma (ARP + TCP RST + 802.11 Deauth) Merke
 """
 import argparse
 import csv
+import zipfile
+import xml.sax.saxutils as _xml_esc
 try:
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.chart import BarChart, Reference
     HAS_OPENPYXL = True
 except Exception:
     HAS_OPENPYXL = False
@@ -2553,12 +2557,91 @@ def run_full_session_audit():
     return True, f"{len(targets)} cihaz için tarama başlatıldı"
 
 
-def _style_sheet(ws, headers, rows_2d, center_cols=None):
+def _col_name(col_idx):
+    name = ""
+    while col_idx > 0:
+        col_idx, rem = divmod(col_idx - 1, 26)
+        name = chr(65 + rem) + name
+    return name
+
+
+def _build_minimal_xlsx(sheets_data):
+    """openpyxl yüklü değilse bile gerçek, sütunları ayrılmış geçerli bir .xlsx dosyası üretir."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            + "".join(
+                f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                for i in range(1, len(sheets_data) + 1)
+            )
+            + '</Types>'
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>'
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(
+                f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                for i in range(1, len(sheets_data) + 1)
+            )
+            + '</Relationships>'
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets>'
+            + "".join(
+                f'<sheet name="{_xml_esc.escape(title[:31])}" sheetId="{i}" r:id="rId{i}"/>'
+                for i, (title, _, _) in enumerate(sheets_data, start=1)
+            )
+            + '</sheets></workbook>'
+        )
+        for i, (_, headers, rows_2d) in enumerate(sheets_data, start=1):
+            all_r = [headers] + list(rows_2d)
+            xml_rows = []
+            for r_idx, r_vals in enumerate(all_r, start=1):
+                cells_xml = []
+                for c_idx, val in enumerate(r_vals, start=1):
+                    ref = f"{_col_name(c_idx)}{r_idx}"
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        cells_xml.append(f'<c r="{ref}"><v>{val}</v></c>')
+                    else:
+                        txt = _xml_esc.escape(str(val if val is not None else ""))
+                        cells_xml.append(f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{txt}</t></is></c>')
+                xml_rows.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+            zf.writestr(
+                f"xl/worksheets/sheet{i}.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(xml_rows)}</sheetData>'
+                '</worksheet>'
+            )
+    return out.getvalue()
+
+
+def _style_sheet(ws, headers, rows_2d, center_cols=None, num_formats=None, add_filter=True):
     center_cols = set(center_cols or ())
+    num_formats = num_formats or {}
     ws.views.sheetView[0].showGridLines = True
-    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="F8FAFC")
     zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    white_fill = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="solid")
     thin_side = Side(style="thin", color="CBD5E1")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
@@ -2569,38 +2652,46 @@ def _style_sheet(ws, headers, rows_2d, center_cols=None):
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         cell.border = cell_border
-    ws.row_dimensions[1].height = 26
+    ws.row_dimensions[1].height = 28
     ws.freeze_panes = "A2"
 
     for r_idx, vals in enumerate(rows_2d, start=2):
         ws.append(vals)
+        ws.row_dimensions[r_idx].height = 22
+        row_fill = zebra_fill if r_idx % 2 == 1 else white_fill
         for c_idx in range(1, len(headers) + 1):
             c = ws.cell(row=r_idx, column=c_idx)
             c.border = cell_border
             c.font = Font(name="Calibri", size=10.5, color="0F172A")
-            if r_idx % 2 == 1:
-                c.fill = zebra_fill
+            c.fill = row_fill
+            if c_idx in num_formats:
+                c.number_format = num_formats[c_idx]
             if c_idx in center_cols:
                 c.alignment = Alignment(horizontal="center", vertical="center")
             else:
                 c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
+    if add_filter and len(headers) > 0:
+        last_col_let = _col_name(len(headers))
+        last_row_num = max(2, len(rows_2d) + 1)
+        ws.auto_filter.ref = f"A1:{last_col_let}{last_row_num}"
+
     for col_cells in ws.columns:
         col_letter = col_cells[0].column_letter
         max_len = max(len(str(cell.value or "")) for cell in col_cells)
-        ws.column_dimensions[col_letter].width = min(48, max(14, max_len + 4))
+        ws.column_dimensions[col_letter].width = min(44, max(14, max_len + 4))
 
 
 def export_session_audit_xlsx():
-    """Tüm cihazları, özet metrikleri, ziyaret edilen siteleri ve CVE kayıtlarını çok sekmeli Excel (.xlsx) olarak üretir."""
+    """Tüm cihazları, özet metrikleri, ziyaret edilen siteleri ve CVE kayıtlarını düzenli Excel (.xlsx) olarak üretir."""
     rows = _build_session_audit_rows()
     headers = [
-        "IP Adresi", "Cihaz Adı / Etiket", "Cihaz Türü", "MAC Adresi", "Üretici",
-        "Hostname", "Ağ Bölgesi", "Anlık Durum", "Giriş/Çıkış Geçmişi",
-        "İzleme / Kontrol Modu", "Açık Portlar", "Servis & Sürüm Bilgileri",
+        "IP Adresi", "Cihaz Adı", "Cihaz Türü", "MAC Adresi", "Üretici",
+        "Hostname", "Ağ Bölgesi", "Durum", "Giriş/Çıkış Geçmişi",
+        "Kontrol Modu", "Açık Portlar", "Servis & Sürüm",
         "Ping (ms)", "İndirme (Kbps)", "Yükleme (Kbps)", "Toplam Veri (Bayt)",
-        "Son Site", "Ziyaret Edilen Siteler", "Harici IP Bağlantıları",
-        "Engelli Siteler", "Açık CVE Sayısı", "İlk Görülme", "Son Görülme", "Denetim Saati"
+        "Son Site", "Ziyaret Edilen Siteler", "Harici IP'ler",
+        "Engelli Siteler", "Açık CVE", "İlk Görülme", "Son Görülme", "Denetim Saati"
     ]
     row_keys = [
         "ip", "display_name", "device_type", "mac", "vendor",
@@ -2610,42 +2701,74 @@ def export_session_audit_xlsx():
         "current_site", "recent_sites", "remote_ips",
         "blocked_domains", "open_cves", "first_seen", "last_seen", "audit_scanned_at"
     ]
+    dev_2d = []
+    for item in rows:
+        vals = []
+        for k in row_keys:
+            v = item.get(k, "")
+            if k in ("down_kbps", "up_kbps"):
+                try:
+                    v = float(v)
+                except Exception:
+                    v = 0.0
+            elif k in ("total_bytes", "open_cves"):
+                try:
+                    v = int(v)
+                except Exception:
+                    v = 0
+            vals.append(v)
+        dev_2d.append(vals)
+
+    dns_2d = [
+        [s.get("time", ""), s.get("ip", ""), s.get("device_name", ""),
+         s.get("site", ""), s.get("brand", ""), s.get("raw_domain", ""), s.get("proto", "")]
+        for s in list(DNS_LOGS) if not s.get("is_noise")
+    ]
+    v_2d = [
+        [v.get("created_at", ""), v.get("ip", ""), v.get("mac", ""), v.get("port", ""),
+         v.get("service", ""), v.get("version", ""), v.get("cve", ""),
+         v.get("severity", ""), v.get("status", ""), v.get("note", "")]
+        for v in load_vulns()
+    ]
 
     if HAS_OPENPYXL:
         wb = openpyxl.Workbook()
 
-        # 1. Özet Sekmesi
+        # 1. Özet & Grafik Sekmesi
         ws_sum = wb.active
         ws_sum.title = "Özet"
-        total_devs = len(rows)
-        online_devs = sum(1 for r in rows if "Aktif" in str(r.get("connection_status", "")))
-        rogue_devs = sum(1 for r in rows if "Sahte Wi-Fi" in str(r.get("network_zone", "")))
-        open_cves_sum = sum(int(r.get("open_cves") or 0) for r in rows)
+        n_rows = max(2, len(dev_2d) + 1)
         sum_rows = [
             ["Rapor Zamanı", datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
-            ["Toplam Kayıtlı Cihaz", total_devs],
-            ["Şu An Ağda Aktif Cihaz", online_devs],
-            ["Sahte Wi-Fi İstemci Sayısı", rogue_devs],
-            ["Toplam Açık CVE Kaydı", open_cves_sum],
+            ["Toplam Kayıtlı Cihaz", f"=COUNTA('Tüm Cihazlar'!A2:A{n_rows})"],
+            ["Şu An Ağda Aktif Cihaz", f"=COUNTIF('Tüm Cihazlar'!H2:H{n_rows},\"*Aktif*\")"],
+            ["Sahte Wi-Fi Cihazı", f"=COUNTIF('Tüm Cihazlar'!G2:G{n_rows},\"*Sahte Wi-Fi*\")"],
+            ["Toplam Veri (Bayt)", f"=SUM('Tüm Cihazlar'!P2:P{n_rows})"],
+            ["Toplam Açık CVE", f"=SUM('Tüm Cihazlar'!U2:U{n_rows})"],
         ]
-        _style_sheet(ws_sum, ["Metrik", "Değer"], sum_rows, center_cols={2})
+        _style_sheet(ws_sum, ["Metrik", "Değer"], sum_rows, center_cols={2}, add_filter=False)
+        ws_sum["B6"].number_format = "#,##0"
+        ws_sum["B7"].number_format = "#,##0"
 
         # 2. Tüm Cihazlar Sekmesi
         ws_dev = wb.create_sheet(title="Tüm Cihazlar")
         _style_sheet(
             ws_dev,
             headers,
-            [[item.get(k, "") for k in row_keys] for item in rows],
-            center_cols={1, 4, 13, 14, 15, 16, 21}
+            dev_2d,
+            center_cols={1, 4, 8, 13, 14, 15, 16, 21},
+            num_formats={14: "0.0", 15: "0.0", 16: "#,##0", 21: "#,##0"}
         )
+        if len(dev_2d) > 0:
+            green_fill = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+            green_font = Font(name="Calibri", size=10.5, bold=True, color="166534")
+            ws_dev.conditional_formatting.add(
+                f"H2:H{len(dev_2d) + 1}",
+                CellIsRule(operator="containsText", formula=['"Aktif"'], fill=green_fill, font=green_font)
+            )
 
-        # 3. Ziyaret Edilen Siteler Sekmesi
+        # 3. Ziyaret Edilen Siteler
         ws_dns = wb.create_sheet(title="Ziyaret Edilen Siteler")
-        dns_2d = [
-            [s.get("time", ""), s.get("ip", ""), s.get("device_name", ""),
-             s.get("site", ""), s.get("brand", ""), s.get("raw_domain", ""), s.get("proto", "")]
-            for s in list(DNS_LOGS) if not s.get("is_noise")
-        ]
         _style_sheet(
             ws_dns,
             ["Saat", "IP Adresi", "Cihaz", "Site", "Platform", "Ham Alan Adı", "Durum/Protokol"],
@@ -2653,14 +2776,8 @@ def export_session_audit_xlsx():
             center_cols={1, 2, 7}
         )
 
-        # 4. Zafiyet & Yama Sekmesi
+        # 4. Zafiyet ve Yama
         ws_v = wb.create_sheet(title="Zafiyet ve Yama")
-        v_2d = [
-            [v.get("created_at", ""), v.get("ip", ""), v.get("mac", ""), v.get("port", ""),
-             v.get("service", ""), v.get("version", ""), v.get("cve", ""),
-             v.get("severity", ""), v.get("status", ""), v.get("note", "")]
-            for v in load_vulns()
-        ]
         _style_sheet(
             ws_v,
             ["Tarih", "IP", "MAC", "Port", "Servis", "Sürüm", "CVE", "Risk", "Durum", "Not"],
@@ -2672,14 +2789,18 @@ def export_session_audit_xlsx():
         wb.save(out_buf)
         return out_buf.getvalue()
 
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(headers)
-    for item in rows:
-        w.writerow([item.get(k, "") for k in row_keys])
-    return buf.getvalue().encode("utf-8-sig")
-
-
+    return _build_minimal_xlsx([
+        ("Özet", ["Metrik", "Değer"], [
+            ["Rapor Zamanı", datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
+            ["Toplam Kayıtlı Cihaz", len(dev_2d)],
+            ["Şu An Ağda Aktif Cihaz", sum(1 for r in rows if "Aktif" in str(r.get("connection_status", "")))],
+            ["Sahte Wi-Fi Cihazı", sum(1 for r in rows if "Sahte Wi-Fi" in str(r.get("network_zone", "")))],
+            ["Toplam Açık CVE", sum(int(r.get("open_cves") or 0) for r in rows)],
+        ]),
+        ("Tüm Cihazlar", headers, dev_2d),
+        ("Ziyaret Edilen Siteler", ["Saat", "IP Adresi", "Cihaz", "Site", "Platform", "Ham Alan Adı", "Durum/Protokol"], dns_2d),
+        ("Zafiyet ve Yama", ["Tarih", "IP", "MAC", "Port", "Servis", "Sürüm", "CVE", "Risk", "Durum", "Not"], v_2d),
+    ])
 
 
 STEALTH_STATE = {
@@ -2822,11 +2943,8 @@ class Handler(BaseHTTPRequestHandler):
                            "application/json; charset=utf-8")
             elif path == "/api/export_session_audit.xlsx":
                 xlsx_bytes = export_session_audit_xlsx()
-                ctype = (
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                    if HAS_OPENPYXL else "text/csv; charset=utf-8"
-                )
-                fname = "netguard_tum_cihazlar_denetim.xlsx" if HAS_OPENPYXL else "netguard_tum_cihazlar_denetim.csv"
+                ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                fname = "netguard_tum_cihazlar_denetim.xlsx"
                 self._send(200, xlsx_bytes, ctype,
                            {"Content-Disposition": f"attachment; filename={fname}"})
             elif path == "/api/export_devices.csv":
@@ -3400,11 +3518,7 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg><span class="nav-label">Sahte Wi-Fi</span></span>
       <span class="nav-badge" id="navWifiBadge">KAPALI</span>
     </div>
-    <div class="nav-item" data-tab="rogue-ap" tabindex="0" title="Sahte Wi-Fi Yayını & Ayarları">
-      <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="nav-label">Sahte Wi-Fi Yayını</span></span>
-      <span class="nav-badge">AP</span>
-    </div>
-    <div class="nav-item" data-tab="dns" tabindex="0" title="Ziyaret Edilen Siteler">
+<div class="nav-item" data-tab="dns" tabindex="0" title="Ziyaret Edilen Siteler">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span class="nav-label">Ziyaret Edilen Siteler</span></span>
       <span class="nav-badge" id="navDnsCount">0</span>
     </div>
@@ -3830,55 +3944,7 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <div class="panel-hint">Yayın SSID/şifre ve başlat/durdur ayarları ayrı <b>Sahte Wi-Fi Yayını</b> sekmesine taşındı.</div>
     </div>
   </section>
-
-  <!-- AYRI SEKME: SAHTE WI-FI YAYINI & AYARLARI -->
-  <section class="section" id="tab-rogue-ap">
-    <div class="ap-banner">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px">
-        <div>
-          <div class="brand-sub" style="color:var(--amber)">ROGUE ACCESS POINT YAYIN YÖNETİMİ</div>
-          <h2 style="margin:4px 0;font-size:20px">Sahte Wi-Fi Yayın Ayarları ve Donanım Durumu</h2>
-          <div style="font-size:12px;color:var(--muted)">SSID ve şifre yapılandırma, yayın başlat/durdur ve sanal arayüz durumunu ayrı sekmeden yönetin.</div>
-        </div>
-        <div id="apConfigBadge" class="tag tag-off">YAYIN KAPALI</div>
-      </div>
-    </div>
-
-    <div class="grid-2">
-      <div class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg> Erişim Noktası Yapılandırması</h2>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:12px">
-          <div>
-            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Sahte Wi-Fi Adı (SSID)</div>
-            <input class="search-input" style="width:100%" id="apSsidInput" value="Ucretsiz_WiFi_5G" placeholder="Örn: Kafe_Ucretsiz_WiFi">
-          </div>
-          <div>
-            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Wi-Fi Şifresi (En az 8 karakter)</div>
-            <input class="search-input" style="width:100%" id="apPassInput" value="12345678" placeholder="En az 8 karakter">
-          </div>
-          <div class="btn-group" style="margin-top:6px">
-            <button class="btn btn-norm" id="btnStartAp" onclick="controlFakeWifi('start')"><svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Yayını Başlat</button>
-            <button class="btn btn-block" id="btnStopAp" onclick="controlFakeWifi('stop')"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg> Yayını Durdur</button>
-          </div>
-          <div id="apMsg" style="font-size:12px;color:var(--cyan)"></div>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title">ℹ️ Yayın ve Ağ Geçidi Bilgisi</h2>
-        </div>
-        <div style="font-size:12.5px;color:var(--muted);line-height:1.7">
-          <p><b>1. Sanal Ağ Geçidi:</b> Yayın açıldığında sanal ağ geçidi <span class="mono c-cyan" id="apGwIpText">192.168.137.1</span> olarak ayarlanır ve IP yönlendirme etkinleştirilir.</p>
-          <p><b>2. Bağlı İstemciler:</b> Ağa bağlanan cihazların hız, veri ve site akışını <b>Sahte Wi-Fi</b> sekmesinden takip edebilirsin.</p>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 5: ZİYARET EDİLEN SİTELER -->
+<!-- TAB 5: ZİYARET EDİLEN SİTELER -->
   <section class="section" id="tab-dns">
     <div class="panel">
       <div class="panel-head">
@@ -6453,6 +6519,8 @@ async function update() {
     $("apStatusBadge").className = "tag " + (fw.active ? "tag-on" : "tag-off");
     const apTxt = fw.active ? `YAYINDA: ${fw.ssid} (${fw.virtual_ip || '192.168.137.1'})` : "YAYIN KAPALI";
     $("apStatusBadge").textContent = apTxt;
+    if ($("apGwIpText")) $("apGwIpText").textContent = fw.virtual_ip || "192.168.137.1";
+    if ($("apVifaceText")) $("apVifaceText").textContent = fw.virtual_iface || (fw.active ? "192.168.137.0/24" : "Pasif");
     if ($("apConfigBadge")) {
       $("apConfigBadge").className = "tag " + (fw.active ? "tag-on" : "tag-off");
       $("apConfigBadge").textContent = apTxt;
