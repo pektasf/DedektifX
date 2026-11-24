@@ -105,14 +105,45 @@ def save_session_devices_locked():
             json.dump(SESSION_DEVICES, f, indent=2, ensure_ascii=False)
     except Exception:
         pass
+AUDIT_STATE_FILE = os.path.join(LOG_DIR, "full_audit_state.json")
+
+
+def _load_persisted_audit_state():
+    try:
+        if os.path.exists(AUDIT_STATE_FILE):
+            with open(AUDIT_STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return {
+                        "last_completed": data.get("last_completed"),
+                        "results": data.get("results") if isinstance(data.get("results"), list) else [],
+                    }
+    except Exception:
+        pass
+    return {"last_completed": None, "results": []}
+
+
+def _save_persisted_audit_state():
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(AUDIT_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({
+                "last_completed": FULL_AUDIT_STATE.get("last_completed"),
+                "results": FULL_AUDIT_STATE.get("results") or [],
+            }, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+_persisted_aud = _load_persisted_audit_state()
 FULL_AUDIT_STATE = {
     "running": False,
     "progress": 0,
     "total": 0,
     "current_ip": "",
-    "last_completed": None,
+    "last_completed": _persisted_aud.get("last_completed"),
     "cancel_requested": False,
-    "results": [],
+    "results": _persisted_aud.get("results") or [],
 }
 
 NOISE_DOMAINS = (
@@ -988,6 +1019,88 @@ def _run_nmap_sv(ip):
         return None, None
 
 
+
+
+def detect_serial_from_ip(ip: str):
+    """Açık servisler (UPnP/SSDP XML, HTTP durum/bilgi uç noktaları, banner) üzerinden seri numarası arar."""
+    ip = (ip or "").strip()
+    if not ip:
+        return ""
+
+    # 1. Yaygın UPnP / Cihaz Bilgi XML & JSON yolları (HTTP 80 / 8080 / 5000)
+    probe_paths = [
+        "/device.xml", "/description.xml", "/upnp/device.xml", "/rootDesc.xml",
+        "/api/status", "/api/v1/system/info", "/cgi-bin/magicBox.cgi?action=getSystemInfo",
+        "/info.json", "/system/info"
+    ]
+    serial_patterns = [
+        r"<serialNumber[^>]*>\s*([^<\r\n]{3,64})\s*</serialNumber>",
+        r'"serial(?:_?number|No|Num)?"\s*:\s*"([^"\r\n]{3,64})"',
+        r"(?:Serial\s*(?:Number|No|#)|Seri\s*No)\s*[:=]\s*([A-Za-z0-9\-_./]{4,48})",
+    ]
+
+    for port in (80, 8080, 5000):
+        try:
+            with socket.create_connection((ip, port), timeout=0.25):
+                pass
+        except OSError:
+            continue
+
+        for pth in probe_paths[:5]:
+            try:
+                url = f"http://{ip}:{port}{pth}"
+                req = urllib.request.Request(url, headers={"User-Agent": "NetGuard-SOC/5.0"})
+                with urllib.request.urlopen(req, timeout=0.6) as resp:
+                    body = resp.read(8192).decode("utf-8", errors="ignore")
+                    for pat in serial_patterns:
+                        m = re.search(pat, body, re.I)
+                        if m:
+                            val = m.group(1).strip()
+                            if val and val.lower() not in ("none", "null", "unknown", "000000", "n/a"):
+                                return val[:48]
+            except Exception:
+                continue
+
+    # 2. SSDP M-SEARCH (UDP 1900) LOCATION başlığından XML okuma
+    try:
+        ssdp_req = (
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            'MAN: "ssdp:discover"\r\n'
+            "MX: 1\r\n"
+            "ST: ssdp:all\r\n\r\n"
+        ).encode("ascii")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.5)
+            s.sendto(ssdp_req, (ip, 1900))
+            while True:
+                try:
+                    data, addr = s.recvfrom(2048)
+                except socket.timeout:
+                    break
+                if addr and addr[0] == ip:
+                    txt = data.decode("utf-8", errors="ignore")
+                    m_loc = re.search(r"^LOCATION:\s*(\S+)", txt, re.M | re.I)
+                    if m_loc:
+                        loc_url = m_loc.group(1).strip()
+                        try:
+                            req = urllib.request.Request(loc_url, headers={"User-Agent": "NetGuard-SOC/5.0"})
+                            with urllib.request.urlopen(req, timeout=0.6) as resp:
+                                xml_b = resp.read(8192).decode("utf-8", errors="ignore")
+                                for pat in serial_patterns:
+                                    m_s = re.search(pat, xml_b, re.I)
+                                    if m_s:
+                                        val = m_s.group(1).strip()
+                                        if val and len(val) >= 3:
+                                            return val[:48]
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
+    return ""
+
+
 def deep_scan_device(ip):
     """Seçilen tek IP için Nmap -sV (varsa) veya paralel dahili probe ile PORT/STATE/SERVICE/VERSION taraması yapar."""
     net_info = get_active_wifi_context(ip)
@@ -1021,11 +1134,13 @@ def deep_scan_device(ip):
 
     lat = ping_once(ip, 1000)
     host = hostname_of(ip)
+    serial_no = detect_serial_from_ip(ip)
     return {
         "ip": ip,
         "ports": found,
         "ping_ms": lat,
         "hostname": host,
+        "serial_number": serial_no or "-",
         "engine": engine,
         "network_info": net_info,
     }
@@ -2482,6 +2597,7 @@ def _collect_port_versions_for_ip(ip):
         "versions_str": " | ".join(ver_parts) if ver_parts else "Sürüm tespit edilemedi",
         "ping_ms": res.get("ping_ms"),
         "hostname": res.get("hostname") or "",
+        "serial_number": res.get("serial_number") or "-",
         "engine": res.get("engine") or "",
         "raw_ports": res.get("ports") or [],
     }
@@ -2555,6 +2671,7 @@ def _build_session_audit_rows():
             "device_type": ctype,
             "vendor": d.get("vendor") or "Bilinmiyor",
             "hostname": a_info.get("hostname") or d.get("hostname") or "-",
+            "serial_number": a_info.get("serial_number") or d.get("serial_number") or "-",
             "network_zone": net_zone,
             "connection_status": baglanti_durumu,
             "status_history": " → ".join(d.get("status_history") or []),
@@ -2649,6 +2766,7 @@ def run_full_session_audit():
             FULL_AUDIT_STATE["cancel_requested"] = False
             FULL_AUDIT_STATE["current_ip"] = ""
             FULL_AUDIT_STATE["last_completed"] = datetime.now().strftime("%H:%M:%S")
+            _save_persisted_audit_state()
             if was_cancelled:
                 add_event("uyarı", f"Tam Ağ Denetimi durduruldu ({len(scanned)} cihaz tarandı)")
             else:
@@ -2829,7 +2947,7 @@ def export_session_audit_xlsx():
     rows = _build_session_audit_rows()
     headers = [
         "IP Adresi", "Cihaz Adı", "Cihaz Türü", "MAC Adresi", "Üretici",
-        "Hostname", "Ağ Bölgesi", "Durum", "Giriş/Çıkış Geçmişi",
+        "Hostname", "Seri No", "Ağ Bölgesi", "Durum", "Giriş/Çıkış Geçmişi",
         "Kontrol Modu", "Açık Portlar", "Servis & Sürüm",
         "Ping (ms)", "İndirme (Kbps)", "Yükleme (Kbps)", "Toplam Veri (Bayt)",
         "Son Site", "Ziyaret Edilen Siteler", "Harici IP'ler",
@@ -2837,7 +2955,7 @@ def export_session_audit_xlsx():
     ]
     row_keys = [
         "ip", "display_name", "device_type", "mac", "vendor",
-        "hostname", "network_zone", "connection_status", "status_history",
+        "hostname", "serial_number", "network_zone", "connection_status", "status_history",
         "control_mode", "ports", "versions",
         "ping_ms", "down_kbps", "up_kbps", "total_bytes",
         "current_site", "recent_sites", "remote_ips",
@@ -4589,6 +4707,8 @@ async function runDeepScan() {
           <span><b style="color:var(--muted)">Ağ / SSID:</b> <span class="c-cyan">${escHtml(ni.ssid || "-")}</span> <span class="mono" style="color:var(--dim)">(${escHtml(ni.subnet || "-")})</span></span>
           <span style="color:var(--border-hi)">|</span>
           <span><b style="color:var(--muted)">Wi-Fi Adaptörü:</b> <span class="mono" style="color:var(--text)">${escHtml(ni.adapter || ni.iface || "-")}</span></span>
+          <span style="color:var(--border-hi)">|</span>
+          <span><b style="color:var(--muted)">Seri No:</b> <span class="mono c-green">${escHtml(d.serial_number || "-")}</span></span>
           <span style="color:var(--border-hi)">|</span>
           <span><b style="color:var(--muted)">Motor:</b> <span class="port-badge" style="margin:0">${escHtml(d.engine || "Active Probe")}</span></span>
           <span style="margin-left:auto;color:var(--dim)" class="mono">${d.ping_ms != null ? d.ping_ms + " ms" : "Ping kapalı"}</span>
@@ -6710,7 +6830,7 @@ function renderAuditTab() {
       <td>
         <div style="font-weight:600">${escHtml(r.display_name)}</div>
         <div style="font-size:11px;color:var(--cyan)">${escHtml(r.device_type)} · ${escHtml(r.vendor)}</div>
-        <div style="font-size:10.5px;color:var(--muted)">Host: <span class="mono">${escHtml(r.hostname)}</span> · Ping: <span class="mono">${escHtml(r.ping_ms)} ms</span></div>
+        <div style="font-size:10.5px;color:var(--muted)">Host: <span class="mono">${escHtml(r.hostname)}</span> · Seri: <span class="mono c-cyan">${escHtml(r.serial_number || "-")}</span> · Ping: <span class="mono">${escHtml(r.ping_ms)} ms</span></div>
       </td>
       <td>
         ${stTag}
