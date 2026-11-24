@@ -1182,6 +1182,7 @@ class DeviceInspector:
         self.last_conn_seen = {}
         self.last_passive_scan = 0.0
         self._arp_err_logged = False
+        self.kick_states = {}  # ip -> dict with started_at, last_post_rx, last_post_tx, verified, status_label, reason
 
         if HAS_SCAPY:
             threading.Thread(target=self._arp_loop, daemon=True).start()
@@ -1440,6 +1441,70 @@ class DeviceInspector:
             except Exception:
                 pass
 
+
+    def verify_kick_states(self):
+        """Ağdan atılan cihazlarda trafik akıp akmadığını kontrol ederek durumu doğrular."""
+        now = time.monotonic()
+        with self.lock:
+            active_blocks = [(ip, dict(ks)) for ip, ks in self.kick_states.items()
+                             if self.modes.get(ip, {}).get("mode") == "block"]
+
+        for ip, ks in active_blocks:
+            st = self._ensure_dev(ip)
+            rx_now, tx_now = st["rx"], st["tx"]
+            rx_delta = max(0, rx_now - ks.get("last_rx", rx_now))
+            tx_delta = max(0, tx_now - ks.get("last_tx", tx_now))
+            rate_kbps = st.get("down_kbps", 0.0) + st.get("up_kbps", 0.0)
+            elapsed = now - ks.get("started_at", now)
+            has_arp = ks.get("has_arp", True)
+
+            traffic_flowing = (rx_delta > 2048 or tx_delta > 2048) or (rate_kbps > 4.0)
+
+            if not HAS_SCAPY:
+                status_label = "Atılamadı"
+                verified = False
+                reason = "Scapy/Npcap aktif değil"
+            elif not has_arp and elapsed > 2.5:
+                status_label = "Atılamadı"
+                verified = False
+                reason = "Modem MAC adresi çözümlenemedi (ARP engelli veya AP izolasyonu var)"
+            elif traffic_flowing:
+                status_label = "Atılamadı"
+                verified = False
+                reason = f"Trafik devam ediyor ({st.get('down_kbps', 0.0)}↓ / {st.get('up_kbps', 0.0)}↑ Kbps)"
+                # Re-burst spoof & RST when traffic is still flowing
+                info = self.modes.get(ip)
+                if info:
+                    threading.Thread(target=self._send_spoof_burst, args=(ip, info["mac"]), daemon=True).start()
+            elif elapsed < 2.5:
+                status_label = "Atılıyor..."
+                verified = False
+                reason = "ARP & TCP RST paketi gönderiliyor"
+            else:
+                status_label = "Atıldı"
+                verified = True
+                reason = "Trafik durdu, cihaz ağdan çıkarıldı (onaylandı)"
+
+            prev_label = ks.get("status_label")
+            with self.lock:
+                if ip in self.kick_states:
+                    self.kick_states[ip].update({
+                        "last_rx": rx_now,
+                        "last_tx": tx_now,
+                        "last_check": now,
+                        "verified": verified,
+                        "status_label": status_label,
+                        "reason": reason,
+                    })
+
+            if prev_label != status_label and status_label in ("Atıldı", "Atılamadı"):
+                if status_label == "Atıldı":
+                    self._add_step(ip, "MODE", "Ağdan Atıldı (Onaylandı)", reason)
+                    add_event("bilgi", f"ONAYLANDI: {ip} cihazı ağdan atıldı ve trafiği kesildi")
+                else:
+                    self._add_step(ip, "BLOCK", "Ağdan Atılamadı! Trafik Sürüyor", reason)
+                    add_event("uyarı", f"ATILAMADI: {ip} için 'Atıldı' ama trafik devam ediyor ({reason})")
+
     def tick_rates(self, dt):
         if dt <= 0:
             return
@@ -1455,6 +1520,7 @@ class DeviceInspector:
             st["prev_rx"] = st["rx"]
             st["prev_tx"] = st["tx"]
             st["history"].append({"d": dk, "u": uk})
+        self.verify_kick_states()
 
     def _get_gw_mac(self):
         if not self.gw_mac and self.gateway_ip and HAS_SCAPY:
@@ -1476,12 +1542,26 @@ class DeviceInspector:
             has_pass = any(v["mode"] in ("watch", "throttle") for v in self.modes.values())
 
         if mode == "block":
+            st_now = self._ensure_dev(target_ip)
+            gw_m = self._get_gw_mac()
+            has_arp = bool(gw_m and clean_mac)
+            with self.lock:
+                self.kick_states[target_ip] = {
+                    "started_at": time.monotonic(),
+                    "last_rx": st_now["rx"],
+                    "last_tx": st_now["tx"],
+                    "last_check": time.monotonic(),
+                    "verified": False,
+                    "status_label": "Atılıyor...",
+                    "reason": "ARP & TCP RST gönderiliyor, trafik kesintisi doğrulanıyor",
+                    "has_arp": has_arp,
+                }
             set_ip_forwarding(True)
             set_fw_block(target_ip, False)
             self._send_spoof_burst(target_ip, clean_mac)
-            self._add_step(target_ip, "MODE", "Ağ Bağlantısı Kesildi", "ARP Spoof + Çift Yönlü TCP RST + UDP/ICMP Drop")
-            add_event("uyarı", f"LAB: {target_ip} cihazı ağdan atıldı!")
-            return True, "Cihaz ağdan atıldı"
+            self._add_step(target_ip, "MODE", "Ağdan Atılıyor (Doğrulanıyor)", "ARP Spoof + Çift Yönlü TCP RST + Trafik Kontrolü")
+            add_event("uyarı", f"LAB: {target_ip} cihazı için ağdan atma işlemi başlatıldı (doğrulanıyor)")
+            return True, "Cihaz ağdan atılıyor (trafik doğrulanıyor)"
         elif mode == "throttle":
             set_fw_block(target_ip, False)
             set_ip_forwarding(True)
@@ -1548,6 +1628,7 @@ class DeviceInspector:
     def release(self, target_ip):
         with self.lock:
             info = self.modes.pop(target_ip, None)
+            self.kick_states.pop(target_ip, None)
             has_pass = any(v["mode"] in ("watch", "throttle") for v in self.modes.values())
 
         set_fw_block(target_ip, False)
@@ -1840,6 +1921,12 @@ def api_data():
         item["display_name"] = item["alias"] or d.get("hostname") or d["device_type"]
         mode_info = insp.modes.get(ip) if insp else None
         item["control_mode"] = mode_info["mode"] if mode_info else "normal"
+        ks_info = insp.kick_states.get(ip) if (insp and item["control_mode"] == "block") else None
+        item["kick_status"] = ks_info or {
+            "verified": False,
+            "status_label": "Atılamadı" if item["control_mode"] == "block" else "Normal",
+            "reason": "Trafik doğrulaması bekleniyor" if item["control_mode"] == "block" else ""
+        }
         item["blocked_domains"] = sorted(list(insp.blocked_domains.get(ip, []))) if insp else []
         st = insp.dev_stats.get(ip) if insp else None
         if st:
@@ -4058,7 +4145,13 @@ function renderTopoInspector(force = false) {
   if (!force && sig === topoState.lastInspectorSig) return;
   topoState.lastInspectorSig = sig;
 
-  const statusTag = d.control_mode === "block" ? '<span class="tag tag-blk">Ağdan Atıldı</span>'
+  const tks = d.kick_status || {};
+  const statusTag = d.control_mode === "block"
+    ? (tks.verified
+        ? '<span class="tag tag-blk">✓ Atıldı (Onaylı)</span>'
+        : tks.status_label === "Atılıyor..."
+          ? '<span class="tag tag-rogue">⏳ Atılıyor...</span>'
+          : '<span class="tag tag-rogue">✕ Atılamadı</span>')
     : d.control_mode === "throttle" ? '<span class="tag tag-rogue">Hız Kısıtlı</span>'
     : d.control_mode === "watch" ? '<span class="tag tag-watch">İzlemede</span>'
     : d.active ? '<span class="tag tag-on">Aktif</span>'
@@ -4921,7 +5014,8 @@ function renderDevices() {
 
   rows.forEach(d => {
     const tr = document.createElement("tr");
-    if (d.control_mode === "block") tr.className = "row-blocked";
+    const ks = d.kick_status || {};
+    if (d.control_mode === "block") tr.className = ks.verified ? "row-blocked" : "row-watch";
     else if (d.control_mode === "watch" || d.control_mode === "throttle") tr.className = "row-watch";
 
     tr.innerHTML = `
@@ -4939,11 +5033,16 @@ function renderDevices() {
       <td class="mono">${fmtB((d.rx_bytes || 0) + (d.tx_bytes || 0))}</td>
       <td class="mono ${d.ping_ms != null ? msCls(d.ping_ms) : ""}">${d.ping_ms != null ? d.ping_ms + " ms" : "-"}</td>
       <td>
-        ${d.control_mode === "block" ? '<span class="tag tag-blk">Ağdan Atıldı</span>'
+        ${d.control_mode === "block"
+            ? (ks.verified
+                ? `<span class="tag tag-blk" title="${escHtml(ks.reason || '')}">✓ Atıldı (Onaylı)</span>`
+                : ks.status_label === "Atılıyor..."
+                  ? `<span class="tag tag-rogue" title="${escHtml(ks.reason || '')}">⏳ Atılıyor...</span>`
+                  : `<span class="tag tag-rogue" title="${escHtml(ks.reason || '')}">✕ Atılamadı · Trafik Var</span>`)
           : d.control_mode === "throttle" ? '<span class="tag tag-rogue">Hız Kısıtlı</span>'
           : d.control_mode === "watch" ? '<span class="tag tag-watch">İzlemede</span>'
           : d.active ? '<span class="tag tag-on">Aktif</span>'
-          : '<span class="tag tag-off">Pasif</span>'}
+          : '<span class="tag tag-off">Pasif</span>'}${d.control_mode === "block" && !ks.verified ? `<div style="font-size:10px;color:var(--amber);margin-top:2px">${escHtml(ks.reason || "")}</div>` : ""}
       </td>
       <td class="act-cell"></td>
     `;
@@ -5023,7 +5122,13 @@ function renderFocusPanel() {
   $("focusEmpty").style.display = "none";
   $("focusContent").style.display = "block";
 
-  $("fcSub").textContent = `${d.device_type} · ${d.control_mode === "watch" ? "GERÇEK TRAFİK KÖPRÜSÜ (MITM) AKTİF" : d.control_mode === "block" ? "AĞ BAĞLANTISI KESİLDİ" : "STANDART GÖRÜNÜM"}`;
+  const fks = d.kick_status || {};
+  const modeDesc = d.control_mode === "watch"
+    ? "GERÇEK TRAFİK KÖPRÜSÜ (MITM) AKTİF"
+    : d.control_mode === "block"
+      ? (fks.verified ? "AĞ BAĞLANTISI KESİLDİ (TRAFİK DURDU · ONAYLANDI)" : `${(fks.status_label || "ATILAMADI").toUpperCase()}: ${fks.reason || "Trafik devam ediyor"}`)
+      : "STANDART GÖRÜNÜM";
+  $("fcSub").textContent = `${d.device_type} · ${modeDesc}`;
   $("fcTitle").textContent = `${d.display_name} (${d.ip})`;
   $("fcMeta").textContent = `MAC: ${d.mac} · Üretici: ${d.vendor} · Açık Portlar: ${(d.ports && d.ports.length) ? d.ports.join(", ") : "Yok"}`;
 
