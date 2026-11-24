@@ -1183,6 +1183,7 @@ class DeviceInspector:
         self.last_passive_scan = 0.0
         self._arp_err_logged = False
         self.kick_states = {}  # ip -> dict with started_at, last_post_rx, last_post_tx, verified, status_label, reason
+        self.domain_block_states = {}  # (ip, domain) -> dict with hit_count, last_hit, status_label, reason, has_arp
 
         if HAS_SCAPY:
             threading.Thread(target=self._arp_loop, daemon=True).start()
@@ -1411,15 +1412,27 @@ class DeviceInspector:
                 clean_d = qname.rstrip(".").lower()
                 clean_root, _, _ = parse_clean_site(clean_d)
                 blocked_set = self.blocked_domains.get(src, set())
-                if any(clean_d == b or clean_d.endswith("." + b) or clean_root == b for b in blocked_set):
+                matched_b = next((b for b in blocked_set if clean_d == b or clean_d.endswith("." + b) or clean_root == b), None)
+                if matched_b:
+                    with self.lock:
+                        ds = self.domain_block_states.get((src, matched_b))
+                        if ds:
+                            ds["hit_count"] = ds.get("hit_count", 0) + 1
+                            ds["last_hit"] = datetime.now().strftime("%H:%M:%S")
+                            ds["status_label"] = "Engellendi (Onaylı)"
+                            ds["reason"] = f"DNS Sinkhole yanıtı ({ds['hit_count']} istek kesildi)"
                     if pkt.haslayer(UDP):
-                        spoof_pkt = (
+                        qtype = pkt[DNSQR].qtype
+                        rdata = "::" if qtype == 28 else "0.0.0.0"
+                        spoof_l2 = (
+                            Ether(src=self.own_mac, dst=eth_src) /
                             IP(dst=src, src=dst) /
                             UDP(dport=pkt[UDP].sport, sport=53) /
                             DNS(id=pkt[DNS].id, qr=1, aa=1, qd=pkt[DNS].qd,
-                                an=DNSRR(rrname=pkt[DNSQR].qname, ttl=10, rdata="0.0.0.0"))
+                                an=DNSRR(rrname=pkt[DNSQR].qname, type=qtype, ttl=5, rdata=rdata))
                         )
-                        send(spoof_pkt, iface=self.iface)
+                        sendp(spoof_l2, iface=self.iface)
+                        return
             except Exception:
                 pass
 
@@ -1429,6 +1442,29 @@ class DeviceInspector:
             sni = extract_tls_sni(bytes(pkt[TCP].payload))
             if sni:
                 self._record_site(src, sni, "HTTPS")
+                clean_sni, _, _ = parse_clean_site(sni)
+                blocked_set = self.blocked_domains.get(src, set())
+                matched_sni_b = next((b for b in blocked_set if sni == b or sni.endswith("." + b) or clean_sni == b), None)
+                if matched_sni_b:
+                    with self.lock:
+                        ds = self.domain_block_states.get((src, matched_sni_b))
+                        if ds:
+                            ds["hit_count"] = ds.get("hit_count", 0) + 1
+                            ds["last_hit"] = datetime.now().strftime("%H:%M:%S")
+                            ds["status_label"] = "Engellendi (Onaylı)"
+                            ds["reason"] = f"TLS SNI TCP RST kesildi ({ds['hit_count']} istek)"
+                    tcp_l = pkt[TCP]
+                    try:
+                        rst_client = (
+                            Ether(src=self.own_mac, dst=eth_src) /
+                            IP(src=dst, dst=src) /
+                            TCP(sport=443, dport=tcp_l.sport,
+                                seq=tcp_l.ack, ack=tcp_l.seq + len(pkt[TCP].payload), flags="RA")
+                        )
+                        sendp(rst_client, iface=self.iface)
+                    except Exception:
+                        pass
+                    return
 
         elif pkt.haslayer(TCP) and pkt[TCP].dport == 80 and len(pkt[TCP].payload) > 10:
             if src_info and eth_src != src_info["mac"]:
@@ -1617,10 +1653,41 @@ class DeviceInspector:
         s = self.blocked_domains.setdefault(target_ip, set())
         if action == "add":
             s.add(domain)
-            self._add_step(target_ip, "BLOCK", f"Site Engeli Eklendi: {domain}", "DNS Sinkhole")
-            add_event("uyarı", f"LAB: {target_ip} için '{domain}' engellendi")
+            sc = CTX.get("scanner")
+            dev = next((d for d in (sc.devices if sc else []) if d["ip"] == target_ip), None)
+            mac = (dev["mac"] if dev else "").replace("-", ":").lower()
+            gw_m = self._get_gw_mac()
+            has_arp = bool(HAS_SCAPY and mac and gw_m)
+            init_label = "Bekleniyor (Trafik Yok)" if has_arp else "Engellenemiyor (ARP/Scapy)"
+            init_reason = (
+                "Cihazdan bu siteye istek geldiğinde DNS Sinkhole + TCP RST uygulanacak"
+                if has_arp else
+                "ARP/Scapy hazır değil (Yönetici/Npcap veya cihaz MAC/Modem MAC kontrol edin)"
+            )
+            with self.lock:
+                self.domain_block_states[(target_ip, domain)] = {
+                    "ip": target_ip,
+                    "domain": domain,
+                    "hit_count": 0,
+                    "last_hit": "-",
+                    "status_label": init_label,
+                    "reason": init_reason,
+                    "has_arp": has_arp,
+                }
+            self._add_step(target_ip, "BLOCK", f"Site Engeli Eklendi: {domain}", init_reason)
+            add_event("uyarı", f"LAB: {target_ip} için '{domain}' engeli eklendi ({init_label})")
+            cur_m = self.modes.get(target_ip, {}).get("mode")
+            if cur_m not in ("watch", "throttle", "block") and target_ip not in (self.own_ip, self.gateway_ip):
+                if mac and HAS_SCAPY:
+                    with self.lock:
+                        self.modes[target_ip] = {"mode": "watch", "mac": mac}
+                    set_ip_forwarding(True)
+                    threading.Thread(target=self._send_spoof_burst, args=(target_ip, mac), daemon=True).start()
+                    self._add_step(target_ip, "MODE", "Site Engeli İçin Trafik Köprüsü (MITM) Açıldı", "DNS/HTTPS paketleri yakalanıyor")
         else:
             s.discard(domain)
+            with self.lock:
+                self.domain_block_states.pop((target_ip, domain), None)
             self._add_step(target_ip, "MODE", f"Site Engeli Kaldırıldı: {domain}", "DNS Sinkhole")
             add_event("bilgi", f"LAB: {target_ip} için '{domain}' engeli kaldırıldı")
         return True, "Güncellendi"
@@ -1927,7 +1994,19 @@ def api_data():
             "status_label": "Atılamadı" if item["control_mode"] == "block" else "Normal",
             "reason": "Trafik doğrulaması bekleniyor" if item["control_mode"] == "block" else ""
         }
-        item["blocked_domains"] = sorted(list(insp.blocked_domains.get(ip, []))) if insp else []
+        b_list = sorted(list(insp.blocked_domains.get(ip, []))) if insp else []
+        item["blocked_domains"] = b_list
+        bd_detail = []
+        for dom in b_list:
+            ds = (insp.domain_block_states.get((ip, dom)) if insp else None) or {
+                "domain": dom,
+                "hit_count": 0,
+                "last_hit": "-",
+                "status_label": "Bekleniyor (Trafik Yok)",
+                "reason": "Cihazdan bu siteye istek bekleniyor"
+            }
+            bd_detail.append(ds)
+        item["blocked_domains_detail"] = bd_detail
         st = insp.dev_stats.get(ip) if insp else None
         if st:
             item["rx_bytes"] = st["rx"]
@@ -5166,8 +5245,15 @@ function renderFocusPanel() {
     actBox.append(bW, bB, bDeauth);
   }
 
-  $("blockedDomainsList").innerHTML = (d.blocked_domains && d.blocked_domains.length)
-    ? d.blocked_domains.map(dom => `<span class="tag tag-blk" style="cursor:pointer" onclick="toggleDomainBlock('${d.ip}','${dom}','remove')">🚫 ${dom} ✕</span>`).join("")
+  const bdDetails = d.blocked_domains_detail || [];
+  $("blockedDomainsList").innerHTML = bdDetails.length
+    ? bdDetails.map(bd => {
+        const isHit = (bd.hit_count || 0) > 0;
+        const isErr = (bd.status_label || "").startsWith("Engellenemiyor");
+        const tagCls = isHit ? "tag-blk" : (isErr ? "tag-rogue" : "tag-watch");
+        const stTxt = isHit ? `✓ Engellendi (${bd.hit_count} istek)` : (bd.status_label || "Bekleniyor");
+        return `<span class="tag ${tagCls}" style="cursor:pointer" title="${escHtml(bd.reason || '')}" onclick="toggleDomainBlock('${d.ip}','${escHtml(bd.domain)}','remove')">🚫 ${escHtml(bd.domain)} · ${escHtml(stTxt)} ✕</span>`;
+      }).join("")
     : '<span style="color:var(--dim);font-size:11px">Bu cihaz için engellenmiş site yok.</span>';
 
   $("fcTimeline").innerHTML = (d.timeline && d.timeline.length)
