@@ -6,6 +6,12 @@ Hız Sınırlama (QoS), Hibrit Ağdan Atma (ARP + TCP RST + 802.11 Deauth) Merke
 """
 import argparse
 import csv
+try:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    HAS_OPENPYXL = True
+except Exception:
+    HAS_OPENPYXL = False
 import io
 import ipaddress
 import json
@@ -71,6 +77,38 @@ DEV_HIST_LEN = 90
 CTX = {}
 EVENTS = deque(maxlen=400)
 DNS_LOGS = deque(maxlen=800)
+SESSION_FILE = os.path.join(LOG_DIR, "session_devices.json")
+SESSION_DEVICES = {}       # key (mac or ip) -> dict of all devices seen
+SESSION_LOCK = threading.Lock()
+
+
+def load_session_devices():
+    try:
+        if os.path.exists(SESSION_FILE):
+            with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_session_devices_locked():
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(SESSION_FILE, "w", encoding="utf-8") as f:
+            json.dump(SESSION_DEVICES, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+FULL_AUDIT_STATE = {
+    "running": False,
+    "progress": 0,
+    "total": 0,
+    "current_ip": "",
+    "last_completed": None,
+    "results": [],
+}
 
 NOISE_DOMAINS = (
     "gvt1.com", "gvt2.com", "gvt3.com", "1e100.net", "googleapis.com",
@@ -510,6 +548,26 @@ def read_arp(net):
         if mac in ("FF-FF-FF-FF-FF-FF", "00-00-00-00-00-00"):
             continue
         res[ip] = mac
+
+    if IS_WIN:
+        ps_nb = (
+            "Get-NetNeighbor -AddressFamily IPv4 -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.State -in @('Reachable','Stale','Delay','Probe','Permanent') } | "
+            'ForEach-Object { "$($_.IPAddress) $($_.LinkLayerAddress)" }'
+        )
+        nb_out = run(["powershell", "-NoProfile", "-Command", ps_nb], timeout=3)
+        for ip, mac in re.findall(pat, nb_out):
+            mac = mac.replace(":", "-").upper()
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if (addr not in net or addr == net.broadcast_address
+                    or addr == net.network_address):
+                continue
+            if mac in ("FF-FF-FF-FF-FF-FF", "00-00-00-00-00-00"):
+                continue
+            res.setdefault(ip, mac)
     return res
 
 
@@ -1104,6 +1162,9 @@ class FakeWifiManager:
             self._detect_virtual_adapter()
             set_ip_forwarding(True)
             add_event("yeni", f"Sahte Wi-Fi (Rogue AP) başlatıldı: '{ssid}' (IP: {self.virtual_ip or '192.168.137.1'})")
+            sc_ref = CTX.get("scanner")
+            if sc_ref and not sc_ref.scanning:
+                threading.Thread(target=sc_ref.scan, daemon=True).start()
             return True, f"Sahte Wi-Fi '{ssid}' aktif edildi!"
         return False, f"Başlatılamadı (Wi-Fi adaptörünüz Hotspot desteklemiyor olabilir): {out.strip()}"
 
@@ -1853,16 +1914,19 @@ class Scanner:
             networks = [self.net]
             # Sahte Wi-Fi (192.168.137.0/24) aktifse onu da tarama listesine ekle
             fw = CTX.get("fake_wifi")
-            if fw and fw.active and fw.virtual_ip:
-                try:
-                    hs_net = ipaddress.ip_network(f"{fw.virtual_ip}/24", strict=False)
-                    if hs_net != self.net:
-                        networks.append(hs_net)
-                        insp = CTX.get("inspector")
-                        if insp and fw.virtual_iface:
-                            insp.attach_hotspot_sniffer(fw.virtual_iface)
-                except ValueError:
-                    pass
+            if fw:
+                fw._detect_virtual_adapter()
+                if fw.active or fw.virtual_ip:
+                    v_ip = fw.virtual_ip or "192.168.137.1"
+                    try:
+                        hs_net = ipaddress.ip_network(f"{v_ip}/24", strict=False)
+                        if hs_net != self.net:
+                            networks.append(hs_net)
+                            insp = CTX.get("inspector")
+                            if insp and fw.virtual_iface:
+                                insp.attach_hotspot_sniffer(fw.virtual_iface)
+                    except ValueError:
+                        pass
 
             hosts = []
             for n in networks:
@@ -1882,11 +1946,14 @@ class Scanner:
             ips = sorted(arp, key=ipaddress.ip_address)
             aliases = load_aliases()
 
+            insp_ref = CTX.get("inspector")
+
             def enrich(ip):
                 mac = arp[ip]
                 lat = ping_map.get(ip)
-                is_act = lat is not None
                 is_rogue_client = ip.startswith("192.168.137.") and not ip.endswith(".1")
+                has_pkt = bool(insp_ref and ip in insp_ref.dev_stats and (insp_ref.dev_stats[ip]["rx"] + insp_ref.dev_stats[ip]["tx"]) > 0)
+                is_act = (lat is not None) or (is_rogue_client and (ip in arp or has_pkt))
                 c = self.cache.get(ip)
                 if not c or c["mac"] != mac:
                     c = {"mac": mac, "vendor": vendor_of(mac),
@@ -1923,7 +1990,7 @@ class Scanner:
                         add_event("bilgi", f"Cihaz çevrimiçi oldu: {ip} ({name})")
                 self.known_macs.add(mac)
 
-                new_devices.append({
+                dev_entry = {
                     "ip": ip,
                     "mac": mac,
                     "alias": alias,
@@ -1935,7 +2002,25 @@ class Scanner:
                     "active": is_act,
                     "is_rogue_client": is_rogue_client,
                     "last_seen": now,
-                })
+                }
+                new_devices.append(dev_entry)
+                reg_key = (mac if mac and mac != "-" else ip).upper()
+                with SESSION_LOCK:
+                    prev_rec = SESSION_DEVICES.get(reg_key)
+                    if not prev_rec:
+                        SESSION_DEVICES[reg_key] = {
+                            **dev_entry,
+                            "first_seen": now,
+                            "status_history": ["Aktif" if is_act else "Pasif"],
+                            "versions_map": {},
+                            "audit_scanned_at": None,
+                        }
+                    else:
+                        prev_rec.update(dev_entry)
+                        st_lbl = "Aktif" if is_act else "Ayrıldı / Pasif"
+                        if not prev_rec["status_history"] or prev_rec["status_history"][-1] != st_lbl:
+                            prev_rec["status_history"].append(st_lbl)
+                    save_session_devices_locked()
 
             if not self.first_scan:
                 for mac in self.prev_active - cur_active:
@@ -2177,6 +2262,7 @@ def api_data():
         "events": list(EVENTS)[:120],
         "dns_logs": list(DNS_LOGS)[:250],
         "vulns": all_vulns,
+        "stealth": dict(STEALTH_STATE),
     }
 
 
@@ -2291,6 +2377,412 @@ def exec_safe_diag_command(cmd_text):
         return False, f"Çalıştırma hatası: {e}", ""
 
 
+
+
+def _collect_port_versions_for_ip(ip):
+    """Bir IP için açık portları ve servis/sürüm (banner) bilgilerini toplar."""
+    res = deep_scan_device(ip)
+    p_list = []
+    ver_parts = []
+    for item in (res.get("ports") or []):
+        p_str = item.get("port_str") or f"{item.get('port')}/tcp"
+        p_list.append(p_str)
+        svc = item.get("service") or ""
+        ver = item.get("version") or ""
+        if ver and ver != "Sürüm tespit edilemedi":
+            ver_parts.append(f"{p_str} ({svc}): {ver}")
+        elif svc:
+            ver_parts.append(f"{p_str}: {svc}")
+    return {
+        "ports_str": ", ".join(p_list) if p_list else "Açık port yok",
+        "versions_str": " | ".join(ver_parts) if ver_parts else "Sürüm tespit edilemedi",
+        "ping_ms": res.get("ping_ms"),
+        "hostname": res.get("hostname") or "",
+        "engine": res.get("engine") or "",
+        "raw_ports": res.get("ports") or [],
+    }
+
+
+def _build_session_audit_rows():
+    """Oturum boyunca görülen tüm cihazların (ağa girip çıkanlar dahil) tam envanter satırlarını üretir."""
+    aliases = load_aliases()
+    custom_types = load_device_types()
+    all_vulns = load_vulns()
+    insp = CTX.get("inspector")
+    fw = CTX.get("fake_wifi")
+    sc = CTX.get("scanner")
+
+    # Mevcut cihazları da SESSION_DEVICES ile senkronize et
+    with SESSION_LOCK:
+        for d in (sc.devices if sc else []):
+            mac = (d.get("mac") or "").upper()
+            ip = d.get("ip") or ""
+            key = mac if mac and mac != "-" else ip
+            if key not in SESSION_DEVICES:
+                SESSION_DEVICES[key] = {
+                    **dict(d),
+                    "first_seen": d.get("last_seen") or datetime.now().isoformat(timespec="seconds"),
+                    "status_history": ["Aktif" if d.get("active") else "Pasif"],
+                    "versions_str": "",
+                    "audit_scanned_at": None,
+                }
+        snapshot = [dict(v) for v in SESSION_DEVICES.values()]
+
+    audit_map = {r.get("ip"): r for r in (FULL_AUDIT_STATE.get("results") or []) if r.get("ip")}
+    rows = []
+
+    for d in snapshot:
+        ip = d.get("ip", "")
+        mac = (d.get("mac") or "").upper().replace(":", "-")
+        alias = aliases.get(mac, d.get("alias", ""))
+        ctype = custom_types.get(mac, d.get("device_type", "Bilinmiyor"))
+        disp_name = alias or d.get("hostname") or ctype or ip
+
+        st = insp.dev_stats.get(ip) if insp else None
+        rx_b = st["rx"] if st else 0
+        tx_b = st["tx"] if st else 0
+        down_k = st["down_kbps"] if st else 0.0
+        up_k = st["up_kbps"] if st else 0.0
+        cur_app = st["current_app"] if st else "-"
+        sites_list = [s.get("site") for s in list(st["sites"])[:10] if s.get("site") and not s.get("is_noise")] if st else []
+        remotes_list = [f"{r.get('ip')} ({r.get('proto')})" for r in list(st["remote_ips"])[:8]] if st else []
+
+        mode_info = insp.modes.get(ip) if insp else None
+        ctrl_mode = mode_info["mode"] if mode_info else "normal"
+        b_domains = sorted(list(insp.blocked_domains.get(ip, []))) if insp else []
+
+        dev_vulns = [v for v in all_vulns if v.get("mac") == mac or (not v.get("mac") and v.get("ip") == ip)]
+        open_cve_count = sum(1 for v in dev_vulns if v.get("status") == "Açık")
+
+        a_info = audit_map.get(ip, {})
+        ports_str = a_info.get("ports_str") or (", ".join(str(p) for p in (d.get("ports") or [])) or "Açık port yok")
+        versions_str = a_info.get("versions_str") or d.get("versions_str") or "Henüz derin taranmadı"
+        ping_val = a_info.get("ping_ms") if a_info.get("ping_ms") is not None else d.get("ping_ms")
+
+        is_rogue = bool(d.get("is_rogue_client") or (ip.startswith("192.168.137.") and not ip.endswith(".1")))
+        net_zone = f"Sahte Wi-Fi ({fw.ssid if fw else 'AP'})" if is_rogue else "Ana Ağ (LAN)"
+        baglanti_durumu = "Ağda (Aktif)" if d.get("active") else "Ağdan Çıktı / Pasif"
+
+        rows.append({
+            "ip": ip,
+            "mac": mac,
+            "display_name": disp_name,
+            "alias": alias,
+            "device_type": ctype,
+            "vendor": d.get("vendor") or "Bilinmiyor",
+            "hostname": a_info.get("hostname") or d.get("hostname") or "-",
+            "network_zone": net_zone,
+            "connection_status": baglanti_durumu,
+            "status_history": " → ".join(d.get("status_history") or []),
+            "control_mode": ctrl_mode,
+            "ports": ports_str,
+            "versions": versions_str,
+            "ping_ms": ping_val if ping_val is not None else "-",
+            "down_kbps": down_k,
+            "up_kbps": up_k,
+            "total_bytes": rx_b + tx_b,
+            "current_site": cur_app,
+            "recent_sites": ", ".join(dict.fromkeys(sites_list)) or "-",
+            "remote_ips": ", ".join(dict.fromkeys(remotes_list)) or "-",
+            "blocked_domains": ", ".join(b_domains) or "-",
+            "open_cves": open_cve_count,
+            "first_seen": d.get("first_seen") or "-",
+            "last_seen": d.get("last_seen") or "-",
+            "audit_scanned_at": a_info.get("scanned_at") or d.get("audit_scanned_at") or "-",
+        })
+
+    rows.sort(key=lambda r: [int(x) for x in r["ip"].split(".") if x.isdigit()][:4])
+    return rows
+
+
+def run_full_session_audit():
+    """Sistem açılışından beri görülen TÜM cihazları sırayla derinlemesine tarar."""
+    if FULL_AUDIT_STATE.get("running"):
+        return False, "Tam ağ denetimi zaten çalışıyor"
+
+    base_rows = _build_session_audit_rows()
+    targets = [r for r in base_rows if r.get("ip")]
+    FULL_AUDIT_STATE.update({
+        "running": True,
+        "progress": 0,
+        "total": len(targets),
+        "current_ip": "",
+        "results": [],
+    })
+    add_event("bilgi", f"Tam Ağ Denetimi başlatıldı: {len(targets)} cihaz tek tek taranacak")
+
+    def _worker():
+        scanned = []
+        try:
+            for idx, item in enumerate(targets, start=1):
+                ip = item["ip"]
+                FULL_AUDIT_STATE["current_ip"] = ip
+                FULL_AUDIT_STATE["progress"] = idx - 1
+                try:
+                    info = _collect_port_versions_for_ip(ip)
+                except Exception as exc:
+                    info = {
+                        "ports_str": item.get("ports", "-"),
+                        "versions_str": f"Tarama hatası: {exc}",
+                        "ping_ms": item.get("ping_ms"),
+                        "hostname": item.get("hostname", ""),
+                    }
+                entry = {
+                    **item,
+                    "ports": info["ports_str"],
+                    "versions": info["versions_str"],
+                    "ping_ms": info["ping_ms"] if info["ping_ms"] is not None else item.get("ping_ms", "-"),
+                    "hostname": info["hostname"] or item.get("hostname", "-"),
+                    "scanned_at": datetime.now().strftime("%H:%M:%S"),
+                }
+                scanned.append(entry)
+                with SESSION_LOCK:
+                    reg_key = (item.get("mac") if item.get("mac") and item.get("mac") != "-" else ip).upper()
+                    if reg_key in SESSION_DEVICES:
+                        SESSION_DEVICES[reg_key]["versions_str"] = info["versions_str"]
+                        SESSION_DEVICES[reg_key]["audit_scanned_at"] = entry["scanned_at"]
+                FULL_AUDIT_STATE["results"] = list(scanned)
+                FULL_AUDIT_STATE["progress"] = idx
+        finally:
+            FULL_AUDIT_STATE["running"] = False
+            FULL_AUDIT_STATE["current_ip"] = ""
+            FULL_AUDIT_STATE["last_completed"] = datetime.now().strftime("%H:%M:%S")
+            add_event("bilgi", f"Tam Ağ Denetimi tamamlandı ({len(scanned)} cihaz tarandı)")
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True, f"{len(targets)} cihaz için tarama başlatıldı"
+
+
+def _style_sheet(ws, headers, rows_2d, center_cols=None):
+    center_cols = set(center_cols or ())
+    ws.views.sheetView[0].showGridLines = True
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    thin_side = Side(style="thin", color="CBD5E1")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    ws.append(headers)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = cell_border
+    ws.row_dimensions[1].height = 26
+    ws.freeze_panes = "A2"
+
+    for r_idx, vals in enumerate(rows_2d, start=2):
+        ws.append(vals)
+        for c_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=r_idx, column=c_idx)
+            c.border = cell_border
+            c.font = Font(name="Calibri", size=10.5, color="0F172A")
+            if r_idx % 2 == 1:
+                c.fill = zebra_fill
+            if c_idx in center_cols:
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            else:
+                c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+    for col_cells in ws.columns:
+        col_letter = col_cells[0].column_letter
+        max_len = max(len(str(cell.value or "")) for cell in col_cells)
+        ws.column_dimensions[col_letter].width = min(48, max(14, max_len + 4))
+
+
+def export_session_audit_xlsx():
+    """Tüm cihazları, özet metrikleri, ziyaret edilen siteleri ve CVE kayıtlarını çok sekmeli Excel (.xlsx) olarak üretir."""
+    rows = _build_session_audit_rows()
+    headers = [
+        "IP Adresi", "Cihaz Adı / Etiket", "Cihaz Türü", "MAC Adresi", "Üretici",
+        "Hostname", "Ağ Bölgesi", "Anlık Durum", "Giriş/Çıkış Geçmişi",
+        "İzleme / Kontrol Modu", "Açık Portlar", "Servis & Sürüm Bilgileri",
+        "Ping (ms)", "İndirme (Kbps)", "Yükleme (Kbps)", "Toplam Veri (Bayt)",
+        "Son Site", "Ziyaret Edilen Siteler", "Harici IP Bağlantıları",
+        "Engelli Siteler", "Açık CVE Sayısı", "İlk Görülme", "Son Görülme", "Denetim Saati"
+    ]
+    row_keys = [
+        "ip", "display_name", "device_type", "mac", "vendor",
+        "hostname", "network_zone", "connection_status", "status_history",
+        "control_mode", "ports", "versions",
+        "ping_ms", "down_kbps", "up_kbps", "total_bytes",
+        "current_site", "recent_sites", "remote_ips",
+        "blocked_domains", "open_cves", "first_seen", "last_seen", "audit_scanned_at"
+    ]
+
+    if HAS_OPENPYXL:
+        wb = openpyxl.Workbook()
+
+        # 1. Özet Sekmesi
+        ws_sum = wb.active
+        ws_sum.title = "Özet"
+        total_devs = len(rows)
+        online_devs = sum(1 for r in rows if "Aktif" in str(r.get("connection_status", "")))
+        rogue_devs = sum(1 for r in rows if "Sahte Wi-Fi" in str(r.get("network_zone", "")))
+        open_cves_sum = sum(int(r.get("open_cves") or 0) for r in rows)
+        sum_rows = [
+            ["Rapor Zamanı", datetime.now().strftime("%Y-%m-%d %H:%M:%S")],
+            ["Toplam Kayıtlı Cihaz", total_devs],
+            ["Şu An Ağda Aktif Cihaz", online_devs],
+            ["Sahte Wi-Fi İstemci Sayısı", rogue_devs],
+            ["Toplam Açık CVE Kaydı", open_cves_sum],
+        ]
+        _style_sheet(ws_sum, ["Metrik", "Değer"], sum_rows, center_cols={2})
+
+        # 2. Tüm Cihazlar Sekmesi
+        ws_dev = wb.create_sheet(title="Tüm Cihazlar")
+        _style_sheet(
+            ws_dev,
+            headers,
+            [[item.get(k, "") for k in row_keys] for item in rows],
+            center_cols={1, 4, 13, 14, 15, 16, 21}
+        )
+
+        # 3. Ziyaret Edilen Siteler Sekmesi
+        ws_dns = wb.create_sheet(title="Ziyaret Edilen Siteler")
+        dns_2d = [
+            [s.get("time", ""), s.get("ip", ""), s.get("device_name", ""),
+             s.get("site", ""), s.get("brand", ""), s.get("raw_domain", ""), s.get("proto", "")]
+            for s in list(DNS_LOGS) if not s.get("is_noise")
+        ]
+        _style_sheet(
+            ws_dns,
+            ["Saat", "IP Adresi", "Cihaz", "Site", "Platform", "Ham Alan Adı", "Durum/Protokol"],
+            dns_2d,
+            center_cols={1, 2, 7}
+        )
+
+        # 4. Zafiyet & Yama Sekmesi
+        ws_v = wb.create_sheet(title="Zafiyet ve Yama")
+        v_2d = [
+            [v.get("created_at", ""), v.get("ip", ""), v.get("mac", ""), v.get("port", ""),
+             v.get("service", ""), v.get("version", ""), v.get("cve", ""),
+             v.get("severity", ""), v.get("status", ""), v.get("note", "")]
+            for v in load_vulns()
+        ]
+        _style_sheet(
+            ws_v,
+            ["Tarih", "IP", "MAC", "Port", "Servis", "Sürüm", "CVE", "Risk", "Durum", "Not"],
+            v_2d,
+            center_cols={2, 4, 7, 8, 9}
+        )
+
+        out_buf = io.BytesIO()
+        wb.save(out_buf)
+        return out_buf.getvalue()
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(headers)
+    for item in rows:
+        w.writerow([item.get(k, "") for k in row_keys])
+    return buf.getvalue().encode("utf-8-sig")
+
+
+
+
+STEALTH_STATE = {
+    "enabled": False,
+    "ping_hidden": False,
+    "netbios_disabled": False,
+    "mac_spoofed": False,
+    "spoofed_mac": "",
+    "original_mac": "",
+    "last_msg": "Gizlenme kapalı",
+}
+
+
+def _random_unicast_mac():
+    # Locally administered unicast MAC (second hex digit '2', '6', 'A', or 'E')
+    b0 = (random.randint(0, 63) << 2) | 0x02
+    rest = [random.randint(0, 255) for _ in range(5)]
+    return "-".join(f"{x:02X}" for x in [b0] + rest)
+
+
+def set_stealth_mode(enable: bool, spoof_mac: bool = False):
+    """Çalışılan makineyi ağ keşiflerine/ping'e karşı gizler veya normal duruma döndürür."""
+    tr = CTX.get("traffic")
+    sc = CTX.get("scanner")
+    iface = tr.iface if tr else None
+
+    if enable:
+        if IS_WIN:
+            fw_cmd = (
+                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -ErrorAction SilentlyContinue; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Block | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -Direction Inbound -Protocol ICMPv6 -IcmpType 128 -Action Block | Out-Null"
+            )
+            run(["powershell", "-NoProfile", "-Command", fw_cmd], timeout=5)
+            nb_cmd = (
+                "Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' | "
+                "ForEach-Object { $_ | Invoke-CimMethod -MethodName SetTcpipNetbios -Arguments @{TcpipNetbiosOptions=[uint32]2} | Out-Null }"
+            )
+            run(["powershell", "-NoProfile", "-Command", nb_cmd], timeout=5)
+        else:
+            run(["sysctl", "-w", "net.ipv4.icmp_echo_ignore_all=1"], timeout=3)
+
+        mac_msg = ""
+        if spoof_mac and IS_WIN and iface:
+            orig = (sc.own_mac if sc else "") or ""
+            new_mac = _random_unicast_mac()
+            clean_hex = new_mac.replace("-", "")
+            safe_iface = iface.replace("'", "''")
+            ps_mac = (
+                f"$ad = Get-NetAdapter -Name '{safe_iface}' -ErrorAction SilentlyContinue; "
+                f"if($ad){{ Set-NetAdapter -Name $ad.Name -MacAddress '{clean_hex}' -Confirm:$false -ErrorAction SilentlyContinue }}"
+            )
+            run(["powershell", "-NoProfile", "-Command", ps_mac], timeout=6)
+            STEALTH_STATE["mac_spoofed"] = True
+            STEALTH_STATE["spoofed_mac"] = new_mac
+            if orig:
+                STEALTH_STATE["original_mac"] = orig
+            mac_msg = f" · Geçici MAC: {new_mac}"
+
+        STEALTH_STATE.update({
+            "enabled": True,
+            "ping_hidden": True,
+            "netbios_disabled": IS_WIN,
+            "last_msg": f"Gizlenme aktif (ICMP/Ping yanıtı engelli{mac_msg})",
+        })
+        add_event("bilgi", f"GİZLİLİK MODU AKTİF: Cihaz ağda ping/keşiflere karşı gizlendi{mac_msg}")
+        return True, STEALTH_STATE["last_msg"]
+    else:
+        if IS_WIN:
+            run([
+                "powershell", "-NoProfile", "-Command",
+                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -ErrorAction SilentlyContinue"
+            ], timeout=4)
+            nb_restore = (
+                "Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' | "
+                "ForEach-Object { $_ | Invoke-CimMethod -MethodName SetTcpipNetbios -Arguments @{TcpipNetbiosOptions=[uint32]0} | Out-Null }"
+            )
+            run(["powershell", "-NoProfile", "-Command", nb_restore], timeout=5)
+        else:
+            run(["sysctl", "-w", "net.ipv4.icmp_echo_ignore_all=0"], timeout=3)
+
+        if STEALTH_STATE.get("mac_spoofed") and IS_WIN and iface:
+            orig_hex = (STEALTH_STATE.get("original_mac") or "").replace("-", "")
+            if orig_hex:
+                safe_iface_rst = iface.replace("'", "''")
+                ps_rst = (
+                    f"$ad = Get-NetAdapter -Name '{safe_iface_rst}' -ErrorAction SilentlyContinue; "
+                    f"if($ad){{ Set-NetAdapter -Name $ad.Name -MacAddress '{orig_hex}' -Confirm:$false -ErrorAction SilentlyContinue }}"
+                )
+                run(["powershell", "-NoProfile", "-Command", ps_rst], timeout=6)
+
+        STEALTH_STATE.update({
+            "enabled": False,
+            "ping_hidden": False,
+            "netbios_disabled": False,
+            "mac_spoofed": False,
+            "spoofed_mac": "",
+            "last_msg": "Gizlenme kapatıldı (normal ağ görünürlüğü geri yüklendi)",
+        })
+        add_event("bilgi", "GİZLİLİK MODU KAPATILDI: Normal ağ görünürlüğü geri yüklendi")
+        return True, STEALTH_STATE["last_msg"]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -2316,6 +2808,27 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(api_data(), ensure_ascii=False)
                 self._send(200, body.encode("utf-8"),
                            "application/json; charset=utf-8")
+            elif path == "/api/session_audit":
+                payload_out = {
+                    "running": FULL_AUDIT_STATE.get("running", False),
+                    "progress": FULL_AUDIT_STATE.get("progress", 0),
+                    "total": FULL_AUDIT_STATE.get("total", 0),
+                    "current_ip": FULL_AUDIT_STATE.get("current_ip", ""),
+                    "last_completed": FULL_AUDIT_STATE.get("last_completed"),
+                    "rows": _build_session_audit_rows(),
+                }
+                body = json.dumps(payload_out, ensure_ascii=False)
+                self._send(200, body.encode("utf-8"),
+                           "application/json; charset=utf-8")
+            elif path == "/api/export_session_audit.xlsx":
+                xlsx_bytes = export_session_audit_xlsx()
+                ctype = (
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    if HAS_OPENPYXL else "text/csv; charset=utf-8"
+                )
+                fname = "netguard_tum_cihazlar_denetim.xlsx" if HAS_OPENPYXL else "netguard_tum_cihazlar_denetim.csv"
+                self._send(200, xlsx_bytes, ctype,
+                           {"Content-Disposition": f"attachment; filename={fname}"})
             elif path == "/api/export_devices.csv":
                 data_csv = export_devices_csv()
                 self._send(200, data_csv, "text/csv; charset=utf-8",
@@ -2417,6 +2930,16 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/term_exec":
                 ok, msg, out = exec_safe_diag_command(payload.get("command", ""))
                 res = json.dumps({"ok": ok, "msg": msg, "output": out}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+            elif path == "/api/session_audit/scan":
+                ok, msg = run_full_session_audit()
+                res = json.dumps({"ok": ok, "msg": msg, "state": FULL_AUDIT_STATE}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 409, res, "application/json; charset=utf-8")
+            elif path == "/api/stealth":
+                enable_flag = bool(payload.get("enable", False))
+                spoof_flag = bool(payload.get("spoof_mac", False))
+                ok, msg = set_stealth_mode(enable_flag, spoof_mac=spoof_flag)
+                res = json.dumps({"ok": ok, "msg": msg, "stealth": STEALTH_STATE}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 400, res, "application/json; charset=utf-8")
             elif path == "/api/scan_now":
                 sc = CTX.get("scanner")
@@ -2873,9 +3396,13 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="4"/><line x1="12" y1="20" x2="12" y2="22"/><line x1="2" y1="12" x2="4" y2="12"/><line x1="20" y1="12" x2="22" y2="12"/></svg><span class="nav-label">Cihaz Odak</span></span>
       <span class="nav-badge" id="navFocusBadge">ODAK</span>
     </div>
-    <div class="nav-item" data-tab="rogue" tabindex="0" title="Sahte Wi-Fi (Rogue AP)">
+    <div class="nav-item" data-tab="rogue" tabindex="0" title="Sahte Wi-Fi Cihaz & Trafik">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg><span class="nav-label">Sahte Wi-Fi</span></span>
       <span class="nav-badge" id="navWifiBadge">KAPALI</span>
+    </div>
+    <div class="nav-item" data-tab="rogue-ap" tabindex="0" title="Sahte Wi-Fi Yayını & Ayarları">
+      <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span class="nav-label">Sahte Wi-Fi Yayını</span></span>
+      <span class="nav-badge">AP</span>
     </div>
     <div class="nav-item" data-tab="dns" tabindex="0" title="Ziyaret Edilen Siteler">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg><span class="nav-label">Ziyaret Edilen Siteler</span></span>
@@ -2887,6 +3414,10 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     <div class="nav-item" data-tab="events" tabindex="0" title="Olay Günlüğü">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span class="nav-label">Olay Günlüğü</span></span>
       <span class="nav-badge" id="navEvCount">0</span>
+    </div>
+    <div class="nav-item" data-tab="audit" tabindex="0" title="Tüm Cihazlar Denetimi & Excel">
+      <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg><span class="nav-label">Tüm Cihazlar & Excel</span></span>
+      <span class="nav-badge" id="navAuditCount">0</span>
     </div>
     <div class="nav-item" data-tab="terminal" tabindex="0" title="Panel Terminali">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="nav-label">Terminal</span></span>
@@ -2911,6 +3442,8 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <div class="page-sub" id="metaLine">Sistem verileri yükleniyor...</div>
     </div>
     <div class="top-actions">
+      <button class="btn btn-ghost" id="btnStealthToggle" onclick="toggleStealthMode()" title="Ağda ping ve keşiflere karşı gizlen"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg> Ağda Gizlen</button>
+      <label class="toggle-lbl" title="Gizlenirken geçici MAC maskelemesi uygula"><input type="checkbox" id="stealthMacCheck"> MAC Maskele</label>
       <button class="btn btn-ghost" onclick="triggerScan()"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg> Şimdi Tara</button>
       <a class="btn btn-ghost" href="/api/export_dns.csv"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Site Raporu (CSV)</a>
       <a class="btn btn-ghost" href="/api/export_vulns.csv"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg> Zafiyet Raporu (CSV)</a>
@@ -3285,6 +3818,32 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       </div>
     </div>
 
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">⚡ Hızlı Sahte Wi-Fi Müdahale</h2>
+        <div class="btn-group">
+          <button class="btn btn-amber" onclick="bulkRogueKick('block')"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg> Sahte Wi-Fi Cihazlarını At</button>
+          <button class="btn btn-ghost" onclick="bulkRogueKick('normal')"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg> Tümünü Geri Al</button>
+          <button class="btn btn-watch" onclick="switchTab('rogue-ap')">Yayın Ayarlarına Git →</button>
+        </div>
+      </div>
+      <div class="panel-hint">Yayın SSID/şifre ve başlat/durdur ayarları ayrı <b>Sahte Wi-Fi Yayını</b> sekmesine taşındı.</div>
+    </div>
+  </section>
+
+  <!-- AYRI SEKME: SAHTE WI-FI YAYINI & AYARLARI -->
+  <section class="section" id="tab-rogue-ap">
+    <div class="ap-banner">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px">
+        <div>
+          <div class="brand-sub" style="color:var(--amber)">ROGUE ACCESS POINT YAYIN YÖNETİMİ</div>
+          <h2 style="margin:4px 0;font-size:20px">Sahte Wi-Fi Yayın Ayarları ve Donanım Durumu</h2>
+          <div style="font-size:12px;color:var(--muted)">SSID ve şifre yapılandırma, yayın başlat/durdur ve sanal arayüz durumunu ayrı sekmeden yönetin.</div>
+        </div>
+        <div id="apConfigBadge" class="tag tag-off">YAYIN KAPALI</div>
+      </div>
+    </div>
+
     <div class="grid-2">
       <div class="panel">
         <div class="panel-head">
@@ -3302,8 +3861,6 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
           <div class="btn-group" style="margin-top:6px">
             <button class="btn btn-norm" id="btnStartAp" onclick="controlFakeWifi('start')"><svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Yayını Başlat</button>
             <button class="btn btn-block" id="btnStopAp" onclick="controlFakeWifi('stop')"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg> Yayını Durdur</button>
-            <button class="btn btn-amber" onclick="bulkRogueKick('block')">${UI_ICONS.ban} Sahte Wi-Fi Cihazlarını At</button>
-            <button class="btn btn-ghost" onclick="bulkRogueKick('normal')">${UI_ICONS.check} Tümünü Geri Al</button>
           </div>
           <div id="apMsg" style="font-size:12px;color:var(--cyan)"></div>
         </div>
@@ -3311,11 +3868,11 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
 
       <div class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">ℹ️ Sahte Wi-Fi İzleme Notu</h2>
+          <h2 class="panel-title">ℹ️ Yayın ve Ağ Geçidi Bilgisi</h2>
         </div>
         <div style="font-size:12.5px;color:var(--muted);line-height:1.7">
-          <p><b>1. İzole Panel:</b> Bu sekme yalnızca sahte Wi-Fi ağına bağlı cihazların kimlik, hız, toplam veri ve site trafiğini gösterir; ana ağ cihazlarıyla karışmaz.</p>
-          <p><b>2. Müdahale ve Odak:</b> Bağlanan bir cihaza tıklayıp <b>Odak</b> ile detay zaman tünelini açabilir veya <b>İzle / Yavaşlat / Ağdan At</b> ile müdahale edebilirsin.</p>
+          <p><b>1. Sanal Ağ Geçidi:</b> Yayın açıldığında sanal ağ geçidi <span class="mono c-cyan" id="apGwIpText">192.168.137.1</span> olarak ayarlanır ve IP yönlendirme etkinleştirilir.</p>
+          <p><b>2. Bağlı İstemciler:</b> Ağa bağlanan cihazların hız, veri ve site akışını <b>Sahte Wi-Fi</b> sekmesinden takip edebilirsin.</p>
         </div>
       </div>
     </div>
@@ -3424,6 +3981,54 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     </div>
   </section>
 
+
+  <!-- YENİ SEKME: TÜM CİHAZLAR DENETİMİ & EXCEL AKTARIMI -->
+  <section class="section" id="tab-audit">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> Oturum Boyunca Giren/Çıkan Tüm Cihazlar & Detaylı Envanter</h2>
+          <div class="panel-hint">Sistem açıldığı andan itibaren ağa giren ve çıkan tüm cihazların IP, tür, port, sürüm, izleme/odak, trafik, site ve CVE detaylarını tek tek tarayın ve Excel olarak indirin.</div>
+        </div>
+        <div class="btn-group">
+          <button class="btn btn-watch" id="btnAuditScanAll" onclick="startAuditScanAll()"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg> Tara</button>
+          <a class="btn btn-norm" id="btnAuditExcel" href="/api/export_session_audit.xlsx"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Excel İndir</a>
+        </div>
+      </div>
+
+      <div class="toolbar" style="margin-bottom:12px">
+        <input class="search-input" id="auditSearch" placeholder="IP, MAC, cihaz adı, tür, port, sürüm veya site ara...">
+        <button class="filter-btn active" data-afilter="all" onclick="setAuditFilter('all', this)">Tümü</button>
+        <button class="filter-btn" data-afilter="online" onclick="setAuditFilter('online', this)">Aktif Ağda</button>
+        <button class="filter-btn" data-afilter="left" onclick="setAuditFilter('left', this)">Ayrılanlar</button>
+        <button class="filter-btn" data-afilter="rogue" onclick="setAuditFilter('rogue', this)">Sahte Wi-Fi</button>
+        <button class="filter-btn" data-afilter="cve" onclick="setAuditFilter('cve', this)">Açık CVE'li</button>
+      </div>
+
+      <div id="auditStatusBar" style="margin-bottom:14px;padding:10px 14px;background:#080c17;border:1px solid var(--border);border-radius:10px;font-size:12px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+        <span id="auditStatusText">Hazır · Oturum boyunca görülen tüm cihazlar listeleniyor.</span>
+        <span class="mono c-cyan" id="auditProgressText">0 / 0</span>
+      </div>
+
+      <div class="table-wrap">
+        <table style="min-width:1460px">
+          <thead>
+            <tr>
+              <th>IP Adresi</th>
+              <th>Cihaz / Tür / Üretici</th>
+              <th>Giriş-Çıkış Durumu</th>
+              <th>Portlar & Sürümler</th>
+              <th>İzleme / Odak & Trafik</th>
+              <th>Siteler, Harici IP & Engeller</th>
+              <th>Zaman & CVE</th>
+            </tr>
+          </thead>
+          <tbody id="auditTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
   <!-- TAB 8: PANEL TERMİNALİ -->
   <section class="section" id="tab-terminal">
     <div class="panel">
@@ -3505,6 +4110,9 @@ function switchTab(tab) {
   if (isTopo && appData) {
     topoState.autoFitted = false;
     requestAnimationFrame(() => drawTopology());
+  }
+  if (tab === "audit") {
+    fetchSessionAudit();
   }
 }
 
@@ -5641,6 +6249,164 @@ function renderFeeds() {
     </div>`).join("") || '<div style="color:var(--dim);font-size:12px">Olay bekleniyor...</div>';
 }
 
+
+let auditData = null;
+
+async function fetchSessionAudit() {
+  try {
+    const r = await fetch("/api/session_audit", {cache: "no-store"});
+    if (!r.ok) return;
+    auditData = await r.json();
+    renderAuditTab();
+  } catch (e) {}
+}
+
+async function startAuditScanAll() {
+  const btn = $("btnAuditScanAll");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/session_audit/scan", {method: "POST"});
+    const res = await r.json();
+    showToast(res.msg || "Tarama başlatıldı", res.ok ? "ok" : "err");
+    await fetchSessionAudit();
+  } catch (e) {
+    showToast("Tarama başlatılamadı: " + e.message, "err");
+  } finally {
+    if (btn && (!auditData || !auditData.running)) btn.disabled = false;
+  }
+}
+
+let currentAuditFilter = "all";
+
+function setAuditFilter(mode, el) {
+  currentAuditFilter = mode;
+  document.querySelectorAll("#tab-audit .filter-btn[data-afilter]").forEach(b => b.classList.remove("active"));
+  if (el) el.classList.add("active");
+  renderAuditTab();
+}
+
+function copyTextValue(val) {
+  if (!val) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(val).then(() => showToast("Kopyalandı: " + val, "ok")).catch(() => {});
+  }
+}
+
+function renderAuditTab() {
+  if (!auditData) return;
+  const allRows = auditData.rows || [];
+  if ($("navAuditCount")) $("navAuditCount").textContent = allRows.length;
+
+  const q = ($("auditSearch") ? $("auditSearch").value : "").trim().toLowerCase();
+  const rows = allRows.filter(r => {
+    const isOnline = (r.connection_status || "").includes("Aktif");
+    const isRogue = (r.network_zone || "").includes("Sahte Wi-Fi");
+    if (currentAuditFilter === "online" && !isOnline) return false;
+    if (currentAuditFilter === "left" && isOnline) return false;
+    if (currentAuditFilter === "rogue" && !isRogue) return false;
+    if (currentAuditFilter === "cve" && !(Number(r.open_cves || 0) > 0)) return false;
+    if (!q) return true;
+    return [
+      r.ip, r.mac, r.display_name, r.device_type, r.vendor,
+      r.hostname, r.ports, r.versions, r.recent_sites, r.remote_ips, r.blocked_domains
+    ].join(" ").toLowerCase().includes(q);
+  });
+
+  const running = Boolean(auditData.running);
+  const prog = auditData.progress || 0;
+  const tot = auditData.total || allRows.length;
+  const curIp = auditData.current_ip || "";
+
+  const btn = $("btnAuditScanAll");
+  if (btn) {
+    btn.disabled = running;
+    btn.innerHTML = running
+      ? `⏳ Taranıyor (${prog}/${tot})...`
+      : `${UI_ICONS.search} Tara`;
+  }
+
+  if ($("auditStatusText")) {
+    $("auditStatusText").textContent = running
+      ? `Cihazlar tek tek taranıyor · Şu an taranan IP: ${curIp || "..."}`
+      : (auditData.last_completed
+          ? `Son tam tarama tamamlandı (${auditData.last_completed}) · Gösterilen: ${rows.length} / ${allRows.length} cihaz`
+          : `Gösterilen: ${rows.length} / ${allRows.length} cihaz (ağa girip çıkan tüm kayıtlar dahil)`);
+  }
+  if ($("auditProgressText")) {
+    $("auditProgressText").textContent = `${prog} / ${tot}`;
+  }
+
+  const tb = $("auditTableBody");
+  if (!tb) return;
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="7"><div class="empty-state"><div class="es-icon">📋</div>Filtreye uygun cihaz kaydı bulunamadı.</div></td></tr>';
+    return;
+  }
+
+  tb.innerHTML = rows.map(r => {
+    const isOnline = (r.connection_status || "").includes("Aktif");
+    const stTag = isOnline
+      ? '<span class="tag tag-on">Ağda</span>'
+      : '<span class="tag tag-off">Çıktı / Pasif</span>';
+    return `<tr>
+      <td class="mono">
+        <b>${escHtml(r.ip)}</b>
+        <span class="edit-icon" title="IP adresini kopyala" onclick="copyTextValue('${escHtml(r.ip)}')">📋</span>
+        <div style="font-size:10.5px;color:var(--muted)">${escHtml(r.mac)} <span class="edit-icon" title="MAC adresini kopyala" onclick="copyTextValue('${escHtml(r.mac)}')">📋</span></div>
+        <div style="font-size:10.5px;color:var(--amber)">${escHtml(r.network_zone)}</div>
+      </td>
+      <td>
+        <div style="font-weight:600">${escHtml(r.display_name)}</div>
+        <div style="font-size:11px;color:var(--cyan)">${escHtml(r.device_type)} · ${escHtml(r.vendor)}</div>
+        <div style="font-size:10.5px;color:var(--muted)">Host: <span class="mono">${escHtml(r.hostname)}</span> · Ping: <span class="mono">${escHtml(r.ping_ms)} ms</span></div>
+      </td>
+      <td>
+        ${stTag}
+        <div style="font-size:10.5px;color:var(--muted);margin-top:4px">${escHtml(r.status_history || "-")}</div>
+      </td>
+      <td>
+        <div class="mono" style="font-size:11px;color:var(--cyan)">Portlar: ${escHtml(r.ports)}</div>
+        <div style="font-size:11px;color:var(--green);margin-top:3px">Sürümler: ${escHtml(r.versions)}</div>
+      </td>
+      <td>
+        <div style="font-size:11px;font-weight:600;color:var(--indigo)">Mod: ${escHtml(r.control_mode)}</div>
+        <div class="mono" style="font-size:11px;margin-top:2px"><span class="c-green">↓${r.down_kbps}</span> / <span class="c-cyan">↑${r.up_kbps}</span> Kbps · ${fmtB(r.total_bytes || 0)}</div>
+        <div style="font-size:10.5px;color:var(--muted);margin-top:2px">Son: ${escHtml(r.current_site || "-")}</div>
+      </td>
+      <td style="font-size:11px;max-width:260px">
+        <div><b style="color:var(--muted)">Siteler:</b> ${escHtml(r.recent_sites)}</div>
+        <div style="margin-top:2px"><b style="color:var(--muted)">Harici IP:</b> <span class="mono">${escHtml(r.remote_ips)}</span></div>
+        <div style="margin-top:2px"><b style="color:var(--red)">Engelli:</b> ${escHtml(r.blocked_domains)}</div>
+      </td>
+      <td style="font-size:11px">
+        <div>İlk: <span class="mono">${escHtml(r.first_seen)}</span></div>
+        <div>Son: <span class="mono">${escHtml(r.last_seen)}</span></div>
+        <div>Tarama: <span class="mono c-cyan">${escHtml(r.audit_scanned_at)}</span></div>
+        <div style="margin-top:3px">Açık CVE: <b class="${r.open_cves > 0 ? 'c-red' : 'c-green'}">${r.open_cves}</b></div>
+      </td>
+    </tr>`;
+  }).join("");
+}
+
+
+async function toggleStealthMode() {
+  const cur = Boolean(appData && appData.stealth && appData.stealth.enabled);
+  const nextEnable = !cur;
+  const spoofMac = Boolean($("stealthMacCheck") && $("stealthMacCheck").checked);
+  try {
+    const r = await fetch("/api/stealth", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({enable: nextEnable, spoof_mac: spoofMac})
+    });
+    const res = await r.json();
+    showToast(res.msg || (nextEnable ? "Gizlenme aktif" : "Gizlenme kapatıldı"), res.ok ? "ok" : "err");
+    update();
+  } catch (e) {
+    showToast("Gizlenme işlemi hatası: " + e.message, "err");
+  }
+}
+
 async function update() {
   try {
     const ctrl = new AbortController();
@@ -5653,6 +6419,14 @@ async function update() {
 
     $("statusDot").className = "dot";
     $("statusText").textContent = "CANLI İZLEME AKTİF";
+    const stInfo = appData.stealth || {};
+    const bSt = $("btnStealthToggle");
+    if (bSt) {
+      const isStealth = Boolean(stInfo.enabled);
+      bSt.className = "btn " + (isStealth ? "btn-norm active" : "btn-ghost");
+      bSt.textContent = isStealth ? "🛡 Gizli Mod Aktif (Kapat)" : "🕶 Ağda Gizlen";
+      bSt.title = stInfo.last_msg || "Ağda ping ve keşiflere karşı gizlen";
+    }
     $("metaLine").textContent = `Son güncelleme: ${appData.time} · Hedef: ${appData.target} · ${appData.scanning ? "Ağ taranıyor..." : "Son tarama: " + (appData.last_scan || "-")}`;
 
     $("sbIface").textContent = appData.iface;
@@ -5677,7 +6451,15 @@ async function update() {
     $("navWifiBadge").textContent = fw.active ? "AKTİF" : "KAPALI";
     $("navWifiBadge").className = "nav-badge " + (fw.active ? "live" : "off");
     $("apStatusBadge").className = "tag " + (fw.active ? "tag-on" : "tag-off");
-    $("apStatusBadge").textContent = fw.active ? `YAYINDA: ${fw.ssid} (${fw.virtual_ip || '192.168.137.1'})` : "YAYIN KAPALI";
+    const apTxt = fw.active ? `YAYINDA: ${fw.ssid} (${fw.virtual_ip || '192.168.137.1'})` : "YAYIN KAPALI";
+    $("apStatusBadge").textContent = apTxt;
+    if ($("apConfigBadge")) {
+      $("apConfigBadge").className = "tag " + (fw.active ? "tag-on" : "tag-off");
+      $("apConfigBadge").textContent = apTxt;
+    }
+    if ($("apGwIpText")) {
+      $("apGwIpText").textContent = fw.virtual_ip || "192.168.137.1";
+    }
 
     const t = appData.traffic;
     $("kpiDown").textContent = t.down.toFixed(2) + " Mbps";
@@ -5711,6 +6493,11 @@ async function update() {
     drawChart("trafficChart", [{data: hs.map(x => x.d), color: "#34d399"}, {data: hs.map(x => x.u), color: "#38bdf8"}], 300, "5 dk önce");
     drawChart("pingChart", [{data: hs.map(x => x.gw), color: "#38bdf8"}, {data: hs.map(x => x.net), color: "#fbbf24"}], 300, "5 dk önce");
     if ($("tab-topology").classList.contains("active")) drawTopology();
+    if ($("tab-audit").classList.contains("active") || (auditData && auditData.running)) {
+      fetchSessionAudit();
+    } else if (!auditData) {
+      fetchSessionAudit();
+    }
   } catch (e) {
     failCount++;
     if (failCount >= 3) {
@@ -5721,6 +6508,7 @@ async function update() {
 }
 
 $("devSearch").addEventListener("input", renderDevices);
+if ($("auditSearch")) $("auditSearch").addEventListener("input", renderAuditTab);
 $("dnsSearch").addEventListener("input", renderFeeds);
 $("fcSiteFilter").addEventListener("input", renderFocusPanel);
 window.addEventListener("resize", () => {
@@ -5879,6 +6667,9 @@ def main():
     fake_wifi = FakeWifiManager()
     fake_wifi.get_status()
 
+    with SESSION_LOCK:
+        SESSION_DEVICES.update(load_session_devices())
+
     CTX.update({
         "traffic": traffic,
         "scanner": sc,
@@ -5937,6 +6728,8 @@ def main():
         inspector.stop_event.set()
         print("\nAktif izleme, DNS engelleri ve ARP kuralları temizleniyor...")
         inspector.release_all()
+        if STEALTH_STATE.get("enabled"):
+            set_stealth_mode(False)
         print("Kapatıldı.")
 
 
