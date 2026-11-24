@@ -1,0 +1,76 @@
+[2026-11-23 22:54:01] [BILGI] NetGuard SOC v3.0 başlatıldı (http://127.0.0.1:8080)
+[2026-11-23 22:54:42] [YENI] Yeni cihaz katıldı: 192.168.1.142 (B2-99-55-77-BF-9C) - Bilinmiyor [Mobil Cihaz (Gizli MAC)]
+[2026-11-23 22:55:00] [YENI] Yeni cihaz katıldı: 192.168.1.126 (0E-1E-0E-F8-0F-91) - Bilinmiyor [Mobil Cihaz (Gizli MAC)]
+[2026-11-23 23:04:44] [BILGI] NetGuard SOC v4.0 başlatıldı (http://127.0.0.1:8080)
+[2026-11-23 23:05:48] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.126 (Bilinmiyor)
+[2026-11-23 23:06:05] [UYARI] Cihaz ayrıldı: 192.168.1.126 (Bilinmiyor)
+[2026-11-23 23:07:04] [BILGI] Wake-on-LAN paketi gönderildi: B2-99-55-77-BF-9C
+[2026-11-23 23:07:17] [BILGI] LAB: 192.168.1.142 normal ağ akışına döndürüldü
+[2026-11-23 23:07:18] [UYARI] LAB: 192.168.1.142 cihazının interneti kesildi!
+[2026-11-23 23:07:18] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.142 (Bilinmiyor)
+[2026-11-23 23:07:19] [UYARI] LAB: 192.168.1.142 cihazının interneti kesildi!
+[2026-11-23 23:07:34] [BILGI] LAB: 192.168.1.142 normal ağ akışına döndürüldü
+[2026-11-23 23:07:36] [UYARI] Cihaz ayrıldı: 192.168.1.142 (Bilinmiyor)
+[2026-11-23 23:07:37] [YENI] LAB: 192.168.1.142 gerçek internet trafiği izlemeye alındı
+[2026-11-23 23:07:54] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.142 (Bilinmiyor)
+[2026-11-23 23:08:42] [UYARI] LAB: 192.168.1.142 için 'x.com' engellendi
+[2026-11-23 23:09:21] [BILGI] LAB: 192.168.1.142 için 'x.com' engeli kaldırıldı
+[2026-11-23 23:09:40] [UYARI] LAB: 192.168.1.142 için 'x.com' engellendi
+[2026-11-23 23:09:56] [UYARI] LAB: 192.168.1.142 için 'google.com' engellendi
+[2026-11-23 23:10:22] [UYARI] LAB: 192.168.1.142 için 'google.com' engellendi
+[2026-11-23 23:10:49] [BILGI] LAB: 192.168.1.142 için 'google.com' engeli kaldırıldı
+[2026-11-23 23:10:51] [BILGI] LAB: 192.168.1.142 için 'x.com' engeli kaldırıldı
+[2026-11-23 23:11:30] [UYARI] Cihaz ayrıldı: 192.168.1.142 (Bilinmiyor)
+[2026-11-23 23:12:00] [BILGI] NetGuard SOC v5.0 başlatıldı (http://127.0.0.1:8080)
+[2026-11-23 23:13:34] [YENI] Yeni cihaz katıldı: 192.168.1.142 (B2-99-55-77-BF-9C) - Bilinmiyor
+[2026-11-23 23:13:56] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.126 (Bilinmiyor)
+[2026-11-23 23:13:58] [UYARI] Modem ping yanıt vermiyor!
+r!
+[2026-11-23 23:13:59] [BILGI] İnternet ping bağlantısı düzeldi (15 ms)
+[2026-11-23 23:13:59] [BILGI] Modem ping bağlantısı düzeldi (9 ms)
+[2026-11-23 23:14:14] [UYARI] Cihaz ayrıldı: 192.168.1.142 (Bilinmiyor)
+[2026-11-23 23:15:04] [YENI] Sahte Wi-Fi (Rogue AP) başlatıldı: 'Deneme' (IP: 192.168.137.1)
+[2026-11-23 23:15:08] [UYARI] Cihaz ayrıldı: 192.168.1.126 (Bilinmiyor)
+[2026-11-23 23:15:14] [BILGI] Sahte Wi-Fi arayüzü dinlemeye bağlandı: Yerel Ağ Bağlantısı* 2
+[2026-11-23 23:15:27] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.142 (Bilinmiyor)
+[2026-11-23 23:15:37] [UYARI] Modem ping yanıt vermiyor!
+[2026-11-23 23:15:38] [UYARI] İnternet ping yanıt vermiyor!
+[2026-11-23 23:15:40] [BILGI] İnternet ping bağlantısı düzeldi (16 ms)
+[2026-11-23 23:15:40] [BILGI] Modem ping bağlantısı düzeldi (3 ms)
+[2026-11-23 23:16:03] [YENI] Yeni cihaz katıldı [SAHTE WI-FI]: 192.168.137.47 (DA-D5-E2-D1-B7-8D) - Bilinmiyor
+[2026-11-23 23:16:03] [UYARI] Cihaz ayrıldı: 192.168.1.142 (Bilinmiyor)
+[2026-11-23 23:16:13] [UYARI] İnternet ping yanıt vermiyor!
+[2026-11-23 23:16:13] [UYARI] Modem ping yanıt vermiyor!
+[2026-11-23 23:16:15] [BILGI] İnternet ping bağlantısı düzeldi (959 ms)
+[2026-11-23 23:16:16] [BILGI] Modem ping bağlantısı düzeldi (2 ms)
+[2026-11-23 23:16:35] [UYARI] İnternet ping yanıt vermiyor!
+[2026-11-23 23:16:35] [UYARI] Modem ping yanıt vermiyor!
+[2026-11-23 23:16:36] [BILGI] Modem ping bağlantısı düzeldi (2 ms)
+[2026-11-23 23:16:38] [BILGI] İnternet ping bağlantısı düzeldi (16 ms)
+[2026-11-23 23:16:55] [UYARI] İnternet ping yanıt vermiyor!
+[2026-11-23 23:16:55] [UYARI] Modem ping yanıt vermiyor!
+[2026-11-23 23:16:58] [BILGI] İnternet ping bağlantısı düzeldi (15 ms)
+[2026-11-23 23:16:58] [BILGI] Modem ping bağlantısı düzeldi (2 ms)
+[2026-11-23 23:17:09] [UYARI] LAB: 192.168.137.47 cihazının internet hızı sınırlandırıldı
+[2026-11-23 23:17:15] [UYARI] Modem ping yanıt vermiyor!
+[2026-11-23 23:17:17] [UYARI] İnternet ping yanıt vermiyor!
+[2026-11-23 23:17:18] [BILGI] İnternet ping bağlantısı düzeldi (15 ms)
+[2026-11-23 23:17:18] [BILGI] Modem ping bağlantısı düzeldi (2 ms)
+[2026-11-23 23:17:19] [YENI] LAB: 192.168.137.47 gerçek internet trafiği izlemeye alındı
+[2026-11-23 23:17:37] [UYARI] İnternet ping yanıt vermiyor!
+[2026-11-23 23:17:37] [UYARI] Modem ping yanıt vermiyor!
+[2026-11-23 23:17:39] [UYARI] 802.11 Deauth çerçevesi gönderildi: da:d5:e2:d1:b7:8d (BSSID: 48:ed:e6:57:9c:08)
+[2026-11-23 23:17:40] [BILGI] İnternet ping bağlantısı düzeldi (15 ms)
+[2026-11-23 23:17:41] [BILGI] Modem ping bağlantısı düzeldi (2 ms)
+[2026-11-23 23:17:49] [UYARI] LAB: 192.168.137.47 cihazı ağdan atıldı!
+[2026-11-23 23:17:59] [UYARI] İnternet ping yanıt vermiyor!
+[2026-11-23 23:17:59] [UYARI] Modem ping yanıt vermiyor!
+[2026-11-23 23:18:01] [BILGI] Modem ping bağlantısı düzeldi (4 ms)
+[2026-11-23 23:18:01] [BILGI] Sahte Wi-Fi (Rogue AP) yayını durduruldu.
+[2026-11-23 23:18:02] [BILGI] İnternet ping bağlantısı düzeldi (15 ms)
+[2026-11-23 23:18:10] [UYARI] Cihaz ayrıldı: 192.168.137.47 (Bilinmiyor)
+[2026-11-23 23:18:54] [UYARI] Cihaz ayrıldı: 192.168.1.192 (Bilinmiyor)
+[2026-11-23 23:19:12] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.192 (Bilinmiyor)
+[2026-11-23 23:19:39] [UYARI] Cihaz ayrıldı: 192.168.1.192 (Bilinmiyor)
+[2026-11-23 23:19:57] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.192 (Bilinmiyor)
+[2026-11-23 23:20:14] [BILGI] Cihaz çevrimiçi oldu: 192.168.1.126 (Bilinmiyor)
