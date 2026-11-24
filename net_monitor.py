@@ -99,6 +99,8 @@ def load_session_devices():
 
 
 def save_session_devices_locked():
+    if EPHEMERAL_MODE:
+        return
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         with open(SESSION_FILE, "w", encoding="utf-8") as f:
@@ -124,6 +126,8 @@ def _load_persisted_audit_state():
 
 
 def _save_persisted_audit_state():
+    if EPHEMERAL_MODE:
+        return
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         with open(AUDIT_STATE_FILE, "w", encoding="utf-8") as f:
@@ -437,6 +441,8 @@ def search_nvd_cves(query, limit=8):
 def add_event(kind, msg):
     now = datetime.now().strftime("%H:%M:%S")
     EVENTS.appendleft({"time": now, "kind": kind, "msg": msg})
+    if EPHEMERAL_MODE:
+        return
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
         path = os.path.join(LOG_DIR, "events.log")
@@ -447,6 +453,8 @@ def add_event(kind, msg):
 
 
 def log_traffic_csv(traffic, gw, net):
+    if EPHEMERAL_MODE:
+        return
     path = os.path.join(LOG_DIR, "traffic_log.csv")
     new = not os.path.exists(path)
     try:
@@ -2157,6 +2165,8 @@ class Scanner:
             self.scanning = False
 
     def save(self):
+        if EPHEMERAL_MODE:
+            return
         try:
             os.makedirs(os.path.dirname(self.json_path) or ".", exist_ok=True)
             with open(self.json_path, "w", encoding="utf-8") as f:
@@ -3087,6 +3097,28 @@ def export_session_audit_xlsx():
         ("Ziyaret Edilen Siteler", ["Saat", "IP Adresi", "Cihaz", "Site", "Platform", "Ham Alan Adı", "Durum/Protokol"], dns_2d),
         ("Zafiyet ve Yama", ["Tarih", "IP", "MAC", "Port", "Servis", "Sürüm", "CVE", "Risk", "Durum", "Not"], v_2d),
     ])
+
+
+EPHEMERAL_MODE = False
+LOW_NOISE_MODE = False
+
+
+def cleanup_ephemeral_logs():
+    """--ephemeral aktifse oturum sonunda diske yazılan log/envanter dosyalarını temizler."""
+    if not EPHEMERAL_MODE:
+        return
+    for p in (
+        SESSION_FILE,
+        AUDIT_STATE_FILE,
+        os.path.join(LOG_DIR, "events.log"),
+        os.path.join(LOG_DIR, "traffic_log.csv"),
+        CTX.get("scanner").json_path if CTX.get("scanner") else os.path.join(LOG_DIR, "devices.json"),
+    ):
+        try:
+            if p and os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
 
 
 STEALTH_STATE = {
@@ -4226,16 +4258,52 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       </div>
     </div>
 
-    <div class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">⚡ Hızlı Sahte Wi-Fi Müdahale</h2>
-        <div class="btn-group">
-          <button class="btn btn-amber" onclick="bulkRogueKick('block')"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg> Sahte Wi-Fi Cihazlarını At</button>
-          <button class="btn btn-ghost" onclick="bulkRogueKick('normal')"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg> Tümünü Geri Al</button>
-          <button class="btn btn-watch" onclick="switchTab('rogue-ap')">Yayın Ayarlarına Git →</button>
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg> Sahte Wi-Fi Yayın Ayarları ve Kontrolü</h2>
+            <div class="panel-hint">SSID ve şifre belirleyerek yayını başlatın veya durdurun</div>
+          </div>
+          <span class="tag tag-off" id="apConfigBadge">YAYIN KAPALI</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Sahte Wi-Fi Adı (SSID)</div>
+            <input class="search-input" style="width:100%" id="apSsidInput" value="Ucretsiz_WiFi_5G" placeholder="Örn: Kafe_Ucretsiz_WiFi">
+          </div>
+          <div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:5px">Wi-Fi Şifresi (En az 8 karakter)</div>
+            <input class="search-input" style="width:100%" id="apPassInput" value="12345678" placeholder="En az 8 karakter">
+          </div>
+          <div class="btn-group" style="margin-top:4px">
+            <button class="btn btn-norm" id="btnStartAp" onclick="controlFakeWifi('start')"><svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg> Yayını Başlat</button>
+            <button class="btn btn-block" id="btnStopAp" onclick="controlFakeWifi('stop')"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></svg> Yayını Durdur</button>
+            <button class="btn btn-amber" onclick="bulkRogueKick('block')"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg> Sahte Wi-Fi Cihazlarını At</button>
+            <button class="btn btn-ghost" onclick="bulkRogueKick('normal')"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg> Tümünü Geri Al</button>
+          </div>
+          <div id="apMsg" style="font-size:12px;color:var(--cyan)"></div>
         </div>
       </div>
-      <div class="panel-hint">Yayın SSID/şifre ve başlat/durdur ayarları ayrı <b>Sahte Wi-Fi Yayını</b> sekmesine taşındı.</div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">📡 Yayın ve Sanal Ağ Geçidi Bilgisi</h2>
+            <div class="panel-hint">Aktif sanal ağ arayüzü, IP yönlendirme ve istemci özeti</div>
+          </div>
+        </div>
+        <div class="bar-list">
+          <div class="bar-row">
+            <div class="bar-top"><span>Sanal Ağ Geçidi (GW)</span><span class="mono c-cyan" id="apGwIpText">192.168.137.1</span></div>
+            <div class="panel-hint" style="margin:0">Yayın açıldığında IP yönlendirme otomatik etkinleştirilir.</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-top"><span>Sanal Arayüz</span><span class="mono c-green" id="apVifaceText">-</span></div>
+            <div class="panel-hint" style="margin:0">Bağlanan cihazların hız, veri ve site trafiği bu tek sayfada toplanır.</div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 <!-- TAB 5: ZİYARET EDİLEN SİTELER -->
@@ -7119,7 +7187,15 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="Web paneli IP")
     ap.add_argument("--port", type=int, default=8080, help="Web paneli portu")
     ap.add_argument("--no-web", action="store_true", help="Web panelini kapat")
+    ap.add_argument("--ephemeral", action="store_true", help="Disk loglarını yazma ve çıkışta geçici log dosyalarını sil")
+    ap.add_argument("--low-noise", action="store_true", help="Ağ gürültüsünü azaltmak için tarama aralıklarını ve yoklamaları sınırla")
     args = ap.parse_args()
+
+    global EPHEMERAL_MODE, LOW_NOISE_MODE
+    EPHEMERAL_MODE = bool(args.ephemeral)
+    LOW_NOISE_MODE = bool(args.low_noise)
+    if LOW_NOISE_MODE and args.scan_interval == 6:
+        args.scan_interval = 15
 
     try:
         sys.stdout.reconfigure(encoding="utf-8")
@@ -7219,6 +7295,7 @@ def main():
         inspector.release_all()
         if STEALTH_STATE.get("enabled"):
             set_stealth_mode(False)
+        cleanup_ephemeral_logs()
         print("Kapatıldı.")
 
 
