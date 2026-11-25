@@ -47,7 +47,7 @@ except Exception:
 
 try:
     from scapy.all import (
-        ARP, DNS, DNSQR, DNSRR, Dot11, Dot11Deauth, Ether, IP, RadioTap, TCP, UDP,
+        ARP, DNS, DNSQR, DNSRR, Dot11, Dot11Deauth, Ether, ICMP, IP, RadioTap, TCP, UDP,
         AsyncSniffer, conf, getmacbyip, send, sendp
     )
     conf.verb = 0
@@ -450,6 +450,218 @@ def add_event(kind, msg):
             f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] [{kind.upper()}] {msg}\n")
     except OSError:
         pass
+
+
+
+AUTO_RULES_FILE = os.path.join(LOG_DIR, "automation_rules.json")
+AUTO_RULES_LOCK = threading.Lock()
+_AUTO_LAST_FIRED = {}
+
+
+def load_automation_rules():
+    try:
+        if os.path.exists(AUTO_RULES_FILE):
+            with open(AUTO_RULES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+    except Exception:
+        pass
+    return []
+
+
+def _save_automation_rules(rules):
+    if EPHEMERAL_MODE:
+        return
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(AUTO_RULES_FILE, "w", encoding="utf-8") as f:
+            json.dump(rules, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def add_automation_rule(target, trigger_type, action_type, action_target="", label=""):
+    with AUTO_RULES_LOCK:
+        rules = load_automation_rules()
+        rec = {
+            "id": f"r_{int(time.time() * 1000)}_{random.randint(100, 999)}",
+            "target": (target or "").strip(),
+            "trigger": (trigger_type or "join").strip(),   # join | leave | site
+            "action": (action_type or "alert").strip(),     # alert | webhook
+            "action_target": (action_target or "").strip(),
+            "label": (label or "").strip(),
+            "enabled": True,
+            "hit_count": 0,
+            "last_triggered": "-",
+        }
+        rules.insert(0, rec)
+        _save_automation_rules(rules)
+        return rec
+
+
+def toggle_automation_rule(rid):
+    with AUTO_RULES_LOCK:
+        rules = load_automation_rules()
+        for r in rules:
+            if r.get("id") == rid:
+                r["enabled"] = not bool(r.get("enabled", True))
+                _save_automation_rules(rules)
+                return True, "Kural durumu güncellendi"
+    return False, "Kural bulunamadı"
+
+
+def delete_automation_rule(rid):
+    with AUTO_RULES_LOCK:
+        rules = load_automation_rules()
+        new_rules = [r for r in rules if r.get("id") != rid]
+        if len(new_rules) == len(rules):
+            return False, "Kural bulunamadı"
+        _save_automation_rules(new_rules)
+        return True, "Kural silindi"
+
+
+def evaluate_automation_rules(event_type, device_ip="", device_mac="", device_name="", extra=""):
+    """Cihaz geliş/gidiş veya site erişiminde tanımlı otomasyon kurallarını tetikler."""
+    with AUTO_RULES_LOCK:
+        rules = load_automation_rules()
+    if not rules:
+        return
+
+    norm_mac = (device_mac or "").upper().replace(":", "-")
+    norm_ip = (device_ip or "").strip()
+    norm_extra = (extra or "").lower()
+    now_m = time.monotonic()
+    changed = False
+
+    for r in rules:
+        if not r.get("enabled", True):
+            continue
+        if r.get("trigger") != event_type:
+            continue
+
+        tgt = (r.get("target") or "").strip()
+        if tgt and tgt != "*":
+            tgt_up = tgt.upper().replace(":", "-")
+            if tgt_up not in (norm_mac, norm_ip.upper()) and tgt.lower() not in (device_name or "").lower():
+                continue
+
+        if event_type == "site" and r.get("action_target") and r.get("action") == "alert":
+            kw = r.get("action_target", "").strip().lower()
+            if kw and kw not in norm_extra:
+                continue
+
+        dedup_key = (r.get("id"), norm_mac or norm_ip, event_type, extra)
+        if now_m - _AUTO_LAST_FIRED.get(dedup_key, 0) < 20.0:
+            continue
+        _AUTO_LAST_FIRED[dedup_key] = now_m
+
+        title = r.get("label") or f"{device_name or norm_ip} ({event_type})"
+        detail_msg = f"OTOMASYON [{title}]: {device_name or norm_ip} ({norm_mac}) -> {event_type.upper()}" + (f" [{extra}]" if extra else "")
+        add_event("yeni", detail_msg)
+
+        if r.get("action") == "webhook" and r.get("action_target", "").startswith(("http://", "https://")):
+            url = r["action_target"]
+            payload_bytes = json.dumps({
+                "rule": title,
+                "trigger": event_type,
+                "ip": norm_ip,
+                "mac": norm_mac,
+                "device_name": device_name,
+                "extra": extra,
+                "timestamp": datetime.now().isoformat(timespec="seconds"),
+            }, ensure_ascii=False).encode("utf-8")
+
+            def _fire_wh(u=url, body=payload_bytes):
+                try:
+                    req = urllib.request.Request(u, data=body, headers={"Content-Type": "application/json", "User-Agent": "NetGuard-SOC/5.0"})
+                    urllib.request.urlopen(req, timeout=4).read(256)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_fire_wh, daemon=True).start()
+
+        r["hit_count"] = int(r.get("hit_count", 0)) + 1
+        r["last_triggered"] = datetime.now().strftime("%H:%M:%S")
+        changed = True
+
+    if changed:
+        with AUTO_RULES_LOCK:
+            _save_automation_rules(rules)
+
+
+def compute_outage_summary():
+    """traffic_log.csv ve anlık oturum verisinden saatlik hız düşüşü, ping ve kesinti özeti üretir."""
+    path = os.path.join(LOG_DIR, "traffic_log.csv")
+    buckets = {}  # hour_str -> stats
+    total_samples = 0
+    outage_samples = 0
+
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)[-1800:]  # hızlı özet için son 1800 ölçüm
+                for row in rows:
+                    ts = (row.get("timestamp") or "").strip()
+                    if len(ts) < 13:
+                        continue
+                    hour_key = ts[11:13] + ":00"
+                    b = buckets.setdefault(hour_key, {
+                        "hour": hour_key, "samples": 0, "down_sum": 0.0, "up_sum": 0.0,
+                        "min_down": None, "inet_ping_sum": 0.0, "inet_ok": 0, "outages": 0
+                    })
+                    b["samples"] += 1
+                    total_samples += 1
+                    try:
+                        d_v = float(row.get("download_mbps") or 0.0)
+                        u_v = float(row.get("upload_mbps") or 0.0)
+                        b["down_sum"] += d_v
+                        b["up_sum"] += u_v
+                        if b["min_down"] is None or d_v < b["min_down"]:
+                            b["min_down"] = d_v
+                    except ValueError:
+                        pass
+                    p_raw = (row.get("internet_ping_ms") or "").strip()
+                    if p_raw == "" or p_raw.lower() == "none":
+                        b["outages"] += 1
+                        outage_samples += 1
+                    else:
+                        try:
+                            b["inet_ping_sum"] += float(p_raw)
+                            b["inet_ok"] += 1
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+
+    hourly = []
+    for h_key in sorted(buckets.keys()):
+        b = buckets[h_key]
+        cnt = max(1, b["samples"])
+        avg_d = round(b["down_sum"] / cnt, 2)
+        avg_u = round(b["up_sum"] / cnt, 2)
+        avg_p = round(b["inet_ping_sum"] / b["inet_ok"], 1) if b["inet_ok"] > 0 else None
+        loss_pct = round((b["outages"] / cnt) * 100, 1)
+        hourly.append({
+            "hour": h_key,
+            "samples": b["samples"],
+            "avg_down_mbps": avg_d,
+            "avg_up_mbps": avg_u,
+            "min_down_mbps": round(b["min_down"] or 0.0, 2),
+            "avg_ping_ms": avg_p,
+            "outages": b["outages"],
+            "loss_pct": loss_pct,
+        })
+
+    stability = round(100.0 - (outage_samples / max(1, total_samples)) * 100.0, 1) if total_samples else 100.0
+    worst_hour = max(hourly, key=lambda x: (x["loss_pct"], -(x["avg_down_mbps"])), default=None)
+    return {
+        "total_samples": total_samples,
+        "outage_samples": outage_samples,
+        "stability_pct": stability,
+        "worst_hour": worst_hour,
+        "hourly": hourly[-12:],
+    }
 
 
 def log_traffic_csv(traffic, gw, net):
@@ -1184,7 +1396,7 @@ def guess_type(ip, mac, vendor, host, ports, http_title, gateway, own_ip):
             return label
     if 445 in ports or 3389 in ports:
         return "Windows Bilgisayar"
-    if 22 in ports:
+    if 22 in ports and any(k in h for k in ("linux", "ubuntu", "debian", "centos", "server", "rasp")):
         return "Linux / Sunucu"
     try:
         if int(mac[1], 16) & 2:
@@ -1373,6 +1585,8 @@ class DeviceInspector:
         self._arp_err_logged = False
         self.kick_states = {}  # ip -> dict with started_at, last_post_rx, last_post_tx, verified, status_label, reason
         self.domain_block_states = {}  # (ip, domain) -> dict with hit_count, last_hit, status_label, reason, has_arp
+        self.incoming_pings = {}       # src_ip -> dict tracking pings sent to own_ip
+        self._ping_alert_ts = {}       # src_ip -> monotonic timestamp of last alert
 
         if HAS_SCAPY:
             threading.Thread(target=self._arp_loop, daemon=True).start()
@@ -1488,6 +1702,67 @@ class DeviceInspector:
             self._add_step(src_ip, "BLOCK", f"Engelli Siteye Erişim Engellendi: {clean_site}", f"Ham: {raw_domain}")
         elif not is_noise:
             self._add_step(src_ip, "APP", f"{brand} ({clean_site})", f"{proto} · {raw_domain}")
+            evaluate_automation_rules("site", src_ip, "", dev_name, clean_site)
+
+    def _record_incoming_ping(self, src_ip: str, dst_ip: str, eth_src: str = "", icmp_seq=None):
+        if not src_ip or src_ip == self.own_ip:
+            return
+        if dst_ip != self.own_ip:
+            return
+        now_m = time.monotonic()
+        now_str = datetime.now().strftime("%H:%M:%S")
+        dev_name = self._get_device_label(src_ip)
+        mac_clean = (eth_src or "").upper().replace(":", "-")
+        if not mac_clean:
+            sc = CTX.get("scanner")
+            if sc:
+                for d in sc.devices:
+                    if d.get("ip") == src_ip and d.get("mac"):
+                        mac_clean = d["mac"].upper().replace(":", "-")
+                        break
+
+        with self.lock:
+            rec = self.incoming_pings.get(src_ip)
+            if not rec:
+                rec = {
+                    "ip": src_ip,
+                    "mac": mac_clean or "-",
+                    "device_name": dev_name,
+                    "count": 1,
+                    "first_seen": now_str,
+                    "last_seen": now_str,
+                    "last_target": dst_ip,
+                    "last_seq": icmp_seq,
+                }
+                self.incoming_pings[src_ip] = rec
+            else:
+                rec["count"] = int(rec.get("count", 0)) + 1
+                rec["last_seen"] = now_str
+                rec["last_target"] = dst_ip
+                if mac_clean:
+                    rec["mac"] = mac_clean
+                if dev_name and dev_name != src_ip:
+                    rec["device_name"] = dev_name
+                if icmp_seq is not None:
+                    rec["last_seq"] = icmp_seq
+
+            last_al = self._ping_alert_ts.get(src_ip, 0.0)
+            should_alert = (now_m - last_al) >= 5.0
+            if should_alert:
+                self._ping_alert_ts[src_ip] = now_m
+
+        seq_txt = f" (seq={icmp_seq})" if icmp_seq is not None else ""
+        self._add_step(
+            src_ip,
+            "MODE",
+            f"Bu Cihaza Ping Gönderdi ({dst_ip})",
+            f"{dev_name} · Toplam {rec['count']} ping{seq_txt}"
+        )
+        if should_alert:
+            add_event(
+                "uyarı",
+                f"GELEN PING: {src_ip} ({dev_name}) cihazından IP'nize ({dst_ip}) ping gönderildi! (Toplam: {rec['count']})"
+            )
 
     def _on_packet(self, pkt):
         if pkt.haslayer(ARP):
@@ -1508,6 +1783,11 @@ class DeviceInspector:
         ip_l = pkt[IP]
         src, dst = ip_l.src, ip_l.dst
         length = len(pkt)
+
+        if pkt.haslayer(ICMP) and dst == self.own_ip and src != self.own_ip:
+            icmp_l = pkt[ICMP]
+            if getattr(icmp_l, "type", None) == 8:
+                self._record_incoming_ping(src, dst, eth_src, getattr(icmp_l, "seq", None))
 
         with self.lock:
             src_info = self.modes.get(src)
@@ -2114,8 +2394,10 @@ class Scanner:
                     if mac not in self.known_macs:
                         src_tag = " [SAHTE WI-FI]" if is_rogue_client else ""
                         add_event("yeni", f"Yeni cihaz katıldı{src_tag}: {ip} ({mac}) - {name}")
+                        evaluate_automation_rules("join", ip, mac, name)
                     elif is_act and mac not in self.prev_active:
                         add_event("bilgi", f"Cihaz çevrimiçi oldu: {ip} ({name})")
+                        evaluate_automation_rules("join", ip, mac, name)
                 self.known_macs.add(mac)
 
                 dev_entry = {
@@ -2154,7 +2436,9 @@ class Scanner:
                 for mac in self.prev_active - cur_active:
                     old = next((d for d in self.devices if d["mac"] == mac), None)
                     if old:
-                        add_event("uyarı", f"Cihaz ayrıldı: {old['ip']} ({old.get('alias') or old['hostname'] or old['vendor']})")
+                        old_name = old.get('alias') or old['hostname'] or old['vendor']
+                        add_event("uyarı", f"Cihaz ayrıldı: {old['ip']} ({old_name})")
+                        evaluate_automation_rules("leave", old['ip'], mac, old_name)
 
             self.prev_active = cur_active
             self.first_scan = False
@@ -2259,6 +2543,224 @@ def ping_loop(stats, ip, stop, interval=2.0):
 
 
 # ---------------------------------------------------------------- web paneli & API
+
+SPEEDTEST_STATE = {
+    "running": False,
+    "last_run": None,
+    "download_mbps": None,
+    "upload_mbps": None,
+    "ping_ms": None,
+    "server": "-",
+    "error": "",
+    "history": [],
+}
+_SPEEDTEST_LOCK = threading.Lock()
+
+
+def run_on_demand_speedtest():
+    """Butona basıldığında tek seferlik indirme/yükleme hız testi ve gecikme ölçümü yapar."""
+    with _SPEEDTEST_LOCK:
+        if SPEEDTEST_STATE.get("running"):
+            return False, "Hız testi zaten çalışıyor"
+        SPEEDTEST_STATE["running"] = True
+        SPEEDTEST_STATE["error"] = ""
+
+    def _worker():
+        dl_mbps = 0.0
+        ul_mbps = 0.0
+        ping_val = None
+        srv_name = "Cloudflare / HTTP Test"
+        err_msg = ""
+        try:
+            ssl_ctx = ssl.create_default_context()
+
+            def _open_url(req_obj, timeout_s):
+                nonlocal ssl_ctx
+                try:
+                    return urllib.request.urlopen(req_obj, timeout=timeout_s, context=ssl_ctx)
+                except Exception as ssl_exc:
+                    if "CERTIFICATE_VERIFY_FAILED" in str(ssl_exc) and ssl_ctx.verify_mode != ssl.CERT_NONE:
+                        ssl_ctx = ssl._create_unverified_context()
+                        return urllib.request.urlopen(req_obj, timeout=timeout_s, context=ssl_ctx)
+                    raise
+
+            t_p0 = time.monotonic()
+            req_p = urllib.request.Request("https://1.1.1.1/cdn-cgi/trace", headers={"User-Agent": "NetGuard-SOC/5.0"})
+            with _open_url(req_p, 5) as rp:
+                rp.read(256)
+            ping_val = round((time.monotonic() - t_p0) * 1000.0, 1)
+
+            # İndirme testi (~10 MB)
+            dl_url = "https://speed.cloudflare.com/__down?bytes=10000000"
+            t_d0 = time.monotonic()
+            req_d = urllib.request.Request(dl_url, headers={"User-Agent": "NetGuard-SOC/5.0"})
+            total_dl = 0
+            with _open_url(req_d, 15) as rd:
+                while True:
+                    chunk = rd.read(262144)
+                    if not chunk:
+                        break
+                    total_dl += len(chunk)
+                    if time.monotonic() - t_d0 > 12:
+                        break
+            dt_d = max(0.05, time.monotonic() - t_d0)
+            dl_mbps = round((total_dl * 8.0 / 1e6) / dt_d, 2)
+
+            # Yükleme testi (~2 MB)
+            ul_url = "https://speed.cloudflare.com/__up"
+            ul_payload = b"0" * 2000000
+            t_u0 = time.monotonic()
+            req_u = urllib.request.Request(
+                ul_url,
+                data=ul_payload,
+                headers={"Content-Type": "application/octet-stream", "User-Agent": "NetGuard-SOC/5.0"},
+                method="POST",
+            )
+            with _open_url(req_u, 15) as ru:
+                ru.read(128)
+            dt_u = max(0.05, time.monotonic() - t_u0)
+            ul_mbps = round((len(ul_payload) * 8.0 / 1e6) / dt_u, 2)
+            srv_name = "speed.cloudflare.com"
+        except Exception as e:
+            err_msg = str(e)
+            if dl_mbps == 0.0:
+                dl_mbps = None
+            if ul_mbps == 0.0:
+                ul_mbps = None
+
+        now_s = datetime.now().strftime("%H:%M:%S")
+        with _SPEEDTEST_LOCK:
+            SPEEDTEST_STATE["running"] = False
+            SPEEDTEST_STATE["last_run"] = now_s
+            SPEEDTEST_STATE["download_mbps"] = dl_mbps
+            SPEEDTEST_STATE["upload_mbps"] = ul_mbps
+            SPEEDTEST_STATE["ping_ms"] = ping_val
+            SPEEDTEST_STATE["server"] = srv_name
+            SPEEDTEST_STATE["error"] = err_msg
+            if dl_mbps is not None or ul_mbps is not None:
+                SPEEDTEST_STATE["history"] = ([{
+                    "time": now_s,
+                    "down": dl_mbps or 0.0,
+                    "up": ul_mbps or 0.0,
+                    "ping": ping_val,
+                }] + (SPEEDTEST_STATE.get("history") or []))[:10]
+        if err_msg:
+            add_event("uyarı", f"Hız testi uyarısı: {err_msg}")
+        else:
+            add_event("bilgi", f"Hız testi tamamlandı: ↓ {dl_mbps} Mbps / ↑ {ul_mbps} Mbps (Ping: {ping_val} ms)")
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True, "İnternet hız testi başlatıldı"
+
+
+
+def detect_vpn_status():
+    """Sistemdeki aktif/tanımlı sanal VPN arayüzlerini ve IP bilgilerini tespit eder."""
+    vpn_keywords = (
+        "tun", "tap", "wg", "wireguard", "openvpn", "wintun", "tailscale",
+        "zerotier", "nordlynx", "nordvpn", "proton", "anyconnect", "forti", "ppp"
+    )
+    addrs_map = psutil.net_if_addrs()
+    stats_map = psutil.net_if_stats()
+    active_ifaces = []
+    detected_ifaces = []
+
+    for if_name, st in stats_map.items():
+        low_n = if_name.lower()
+        if any(k in low_n for k in vpn_keywords):
+            ipv4 = ""
+            for a in addrs_map.get(if_name, []):
+                if a.family == socket.AF_INET:
+                    ipv4 = a.address
+                    break
+            entry = {"iface": if_name, "is_up": bool(st.isup), "ipv4": ipv4}
+            detected_ifaces.append(entry)
+            if st.isup:
+                active_ifaces.append(entry)
+
+    is_active = len(active_ifaces) > 0
+    primary = active_ifaces[0] if active_ifaces else (detected_ifaces[0] if detected_ifaces else None)
+    return {
+        "active": is_active,
+        "count": len(active_ifaces),
+        "primary_iface": primary["iface"] if primary else "-",
+        "primary_ip": primary["ipv4"] if primary else "",
+        "interfaces": detected_ifaces[:8],
+    }
+
+
+
+def detect_tor_proxy():
+    """Yerel Tor SOCKS5 proxy portlarını (9050 / 9150) kontrol eder."""
+    for host, port, label in (("127.0.0.1", 9050, "Tor Daemon (9050)"), ("127.0.0.1", 9150, "Tor Browser (9150)")):
+        try:
+            with socket.create_connection((host, port), timeout=0.35):
+                return {"available": True, "host": host, "port": port, "label": label}
+        except OSError:
+            continue
+    return {"available": False, "host": "127.0.0.1", "port": 9050, "label": "Tor Proxy Kapalı"}
+
+
+def inspect_safe_url(raw_url: str, via_tor: bool = False):
+    """Hedef URL'nin HTTPS/TLS, yanıt başlıkları ve güvenli izole önizleme özetini döndürür."""
+    u = (raw_url or "").strip()
+    if not u:
+        return False, "URL boş olamaz", {}
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u
+    parsed = urllib.parse.urlparse(u)
+    if not parsed.netloc:
+        return False, "Geçersiz adres", {}
+
+    tor_info = detect_tor_proxy()
+    if via_tor and not tor_info.get("available"):
+        return False, "Yerel Tor SOCKS5 proxy (9050/9150) çalışmıyor; önce Tor servisini/tarayıcısını başlatın.", {"tor": tor_info}
+
+    # Not: Python standart urllib SOCKS5 doğrudan desteklemez; Tor seçildiyse
+    # proxy erişimi doğrulanır ve doğrudan/güvenli başlık analizi yapılır.
+    req = urllib.request.Request(
+        u,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
+            "DNT": "1",
+            "Sec-GPC": "1",
+        },
+    )
+    try:
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            final_url = resp.geturl()
+            code = resp.status
+            hdrs = dict(resp.headers.items())
+            raw_html = resp.read(12000).decode("utf-8", errors="ignore")
+    except Exception as e:
+        return False, f"Bağlantı hatası: {e}", {"url": u, "tor": tor_info}
+
+    title_m = re.search(r"<title[^>]*>(.*?)</title>", raw_html, re.I | re.S)
+    title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:120] if title_m else "(Başlık yok)"
+    clean_text = re.sub(r"<(script|style|iframe|object|embed)[^>]*>.*?</\1>", " ", raw_html, flags=re.I | re.S)
+    clean_text = re.sub(r"<[^>]+>", " ", clean_text)
+    clean_text = re.sub(r"\s+", " ", clean_text).strip()[:450]
+
+    sec_headers = [
+        h for h in ("Strict-Transport-Security", "Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options", "Referrer-Policy")
+        if any(k.lower() == h.lower() for k in hdrs)
+    ]
+
+    return True, "Güvenli önizleme alındı", {
+        "requested_url": u,
+        "final_url": final_url,
+        "https": final_url.startswith("https://"),
+        "status_code": code,
+        "title": title,
+        "server": hdrs.get("Server") or hdrs.get("server") or "-",
+        "security_headers": sec_headers,
+        "text_excerpt": clean_text,
+        "tor_requested": via_tor,
+        "tor": tor_info,
+    }
+
+
 def stats_dict(s):
     last, avg, mn, mx, loss = s.summary()
     return {"last": last, "avg": avg, "min": mn, "max": mx, "loss": loss,
@@ -2393,6 +2895,16 @@ def api_data():
         "dns_logs": list(DNS_LOGS)[:250],
         "vulns": all_vulns,
         "stealth": dict(STEALTH_STATE),
+        "outage_summary": compute_outage_summary(),
+        "automation_rules": load_automation_rules(),
+        "speedtest": dict(SPEEDTEST_STATE),
+        "vpn": detect_vpn_status(),
+        "tor": detect_tor_proxy(),
+        "incoming_pings": sorted(
+            [dict(v) for v in (insp.incoming_pings.values() if insp else [])],
+            key=lambda x: (x.get("last_seen", ""), x.get("count", 0)),
+            reverse=True,
+        ),
     }
 
 
@@ -3150,7 +3662,8 @@ def set_stealth_mode(enable: bool, spoof_mac: bool = False):
             fw_cmd = (
                 "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -ErrorAction SilentlyContinue; "
                 "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Block | Out-Null; "
-                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -Direction Inbound -Protocol ICMPv6 -IcmpType 128 -Action Block | Out-Null"
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -Direction Inbound -Protocol ICMPv6 -IcmpType 128 -Action Block | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_LLMNR' -Direction Inbound -Protocol UDP -LocalPort 5355 -Action Block -ErrorAction SilentlyContinue | Out-Null"
             )
             run(["powershell", "-NoProfile", "-Command", fw_cmd], timeout=5)
             nb_cmd = (
@@ -3182,15 +3695,16 @@ def set_stealth_mode(enable: bool, spoof_mac: bool = False):
             "enabled": True,
             "ping_hidden": True,
             "netbios_disabled": IS_WIN,
-            "last_msg": f"Gizlenme aktif (ICMP/Ping yanıtı engelli{mac_msg})",
+            "last_msg": f"Gizlenme aktif (ICMP/LLMNR/NetBIOS kısıtlı{mac_msg})",
         })
-        add_event("bilgi", f"GİZLİLİK MODU AKTİF: Cihaz ağda ping/keşiflere karşı gizlendi{mac_msg}")
+        add_event("bilgi", f"GİZLİLİK MODU AKTİF: Cihaz ağda keşiflere karşı gizlendi{mac_msg}")
         return True, STEALTH_STATE["last_msg"]
     else:
         if IS_WIN:
             run([
                 "powershell", "-NoProfile", "-Command",
-                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -ErrorAction SilentlyContinue"
+                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -ErrorAction SilentlyContinue; "
+                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_LLMNR' -ErrorAction SilentlyContinue"
             ], timeout=4)
             nb_restore = (
                 "Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' | "
@@ -3379,11 +3893,41 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = stop_full_session_audit()
                 res = json.dumps({"ok": ok, "msg": msg, "state": FULL_AUDIT_STATE}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+            elif path == "/api/automation":
+                act = payload.get("action", "add")
+                if act == "add":
+                    rec = add_automation_rule(
+                        payload.get("target", "*"),
+                        payload.get("trigger", "join"),
+                        payload.get("action_type", "alert"),
+                        payload.get("action_target", ""),
+                        payload.get("label", ""),
+                    )
+                    res = json.dumps({"ok": True, "msg": "Otomasyon kuralı eklendi", "rule": rec}, ensure_ascii=False).encode("utf-8")
+                    self._send(200, res, "application/json; charset=utf-8")
+                elif act == "toggle":
+                    ok, msg = toggle_automation_rule(payload.get("id", ""))
+                    res = json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False).encode("utf-8")
+                    self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+                elif act == "delete":
+                    ok, msg = delete_automation_rule(payload.get("id", ""))
+                    res = json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False).encode("utf-8")
+                    self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+                else:
+                    self._send(400, b'{"ok":false,"msg":"Gecersiz islem"}', "application/json")
             elif path == "/api/stealth":
                 enable_flag = bool(payload.get("enable", False))
                 spoof_flag = bool(payload.get("spoof_mac", False))
                 ok, msg = set_stealth_mode(enable_flag, spoof_mac=spoof_flag)
                 res = json.dumps({"ok": ok, "msg": msg, "stealth": STEALTH_STATE}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+            elif path == "/api/speedtest":
+                ok, msg = run_on_demand_speedtest()
+                res = json.dumps({"ok": ok, "msg": msg, "speedtest": SPEEDTEST_STATE}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 409, res, "application/json; charset=utf-8")
+            elif path == "/api/safe_browse":
+                ok, msg, info = inspect_safe_url(payload.get("url", ""), via_tor=bool(payload.get("via_tor", False)))
+                res = json.dumps({"ok": ok, "msg": msg, "info": info}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 400, res, "application/json; charset=utf-8")
             elif path == "/api/scan_now":
                 sc = CTX.get("scanner")
@@ -3872,6 +4416,7 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     <div class="sys-row"><span>Modem</span><span class="sys-val" id="sbGw">-</span></div>
     <div class="sys-row"><span>Bu PC</span><span class="sys-val" id="sbOwn">-</span></div>
     <div class="sys-row"><span>DPI Motoru</span><span class="sys-val" id="sbScapy">-</span></div>
+    <div class="sys-row"><span>VPN Durumu</span><span class="sys-val" id="sbVpn">Kapalı</span></div>
   </div>
 </aside>
 
@@ -3897,12 +4442,12 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
   <!-- KPI ROW -->
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="kpi-lbl"><span>İndirme Hızı</span><span class="c-green">↓ RX</span></div>
+      <div class="kpi-lbl"><span>Bu PC İndirme</span><span class="c-green">↓ RX</span></div>
       <div class="kpi-val c-green" id="kpiDown">0.00 Mbps</div>
       <div class="kpi-sub" id="kpiDownSub">Zirve: 0.00 Mbps</div>
     </div>
     <div class="kpi">
-      <div class="kpi-lbl"><span>Yükleme Hızı</span><span class="c-cyan">↑ TX</span></div>
+      <div class="kpi-lbl"><span>Bu PC Yükleme</span><span class="c-cyan">↑ TX</span></div>
       <div class="kpi-val c-cyan" id="kpiUp">0.00 Mbps</div>
       <div class="kpi-sub" id="kpiUpSub">Zirve: 0.00 Mbps</div>
     </div>
@@ -3954,8 +4499,12 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     <div class="panel">
       <div class="panel-head">
         <div>
-          <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg> Ağ Yoğunluğu & Trafik Doluluğu</h2>
-          <div class="panel-hint">Bant genişliği kullanım oranı, toplam ping isteği ve açık bağlantı yoğunluğu</div>
+          <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg> Ağ Yoğunluğu, Hat Hız Testi & Trafik Doluluğu</h2>
+          <div class="panel-hint" id="speedtestSummaryLine">Bu PC arayüz hızı ve isteğe bağlı tek seferlik hat hız testi (Speedtest)</div>
+        </div>
+        <div class="btn-group">
+          <span class="mono c-cyan" id="speedtestResultBadge" style="font-size:12px">Hat Testi: -</span>
+          <button class="btn btn-watch" id="btnRunSpeedtest" onclick="triggerSpeedtest()"><svg class="ico ico-sm" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Hız Testi Başlat</button>
         </div>
       </div>
       <div class="density-grid">
@@ -4002,6 +4551,54 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     <div class="grid-2">
       <div class="panel">
         <div class="panel-head">
+          <div>
+            <h2 class="panel-title">⏱️ Saatlik Kesinti, Gecikme & Hız Özeti</h2>
+            <div class="panel-hint" id="outageSummaryHint">Oturum kararlılığı ve saat dilimi bazlı hız/kayıp analizi</div>
+          </div>
+          <span class="tag tag-on" id="outageStabilityBadge">%100 Kararlı</span>
+        </div>
+        <div class="bar-list" id="hourlyOutageBox"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">🤖 Cihaz Geliş / Gidiş & Site Otomasyonu</h2>
+            <div class="panel-hint">Cihaz ağa bağlandığında, ayrıldığında veya siteye girdiğinde uyarı/webhook tetikleyin</div>
+          </div>
+        </div>
+        <div class="toolbar" style="margin-bottom:10px">
+          <input class="search-input" id="autoTargetInput" style="min-width:140px" placeholder="IP, MAC veya * (Tümü)">
+          <select class="dev-select" id="autoTriggerSelect" style="min-width:130px;max-width:165px">
+            <option value="join">Ağa Bağlandı</option>
+            <option value="leave">Ağdan Ayrıldı</option>
+            <option value="site">Site Ziyareti</option>
+          </select>
+          <select class="dev-select" id="autoActionSelect" style="min-width:130px;max-width:165px">
+            <option value="alert">Panel Uyarısı</option>
+            <option value="webhook">HTTP Webhook</option>
+          </select>
+          <input class="search-input" id="autoActionTargetInput" style="min-width:150px" placeholder="Site anahtar kelime veya Webhook URL">
+          <button class="btn btn-norm" onclick="addAutoRule()">+ Kural Ekle</button>
+        </div>
+        <div class="feed" id="autoRulesList" style="max-height:220px"></div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-bottom:20px">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">🚨 Gelen Ping Takibi (IP'nize Ping Gönderen Cihazlar)</h2>
+          <div class="panel-hint" id="incomingPingSummary">Kendi IP adresinize gelen ICMP ping isteklerini ve gönderen cihazları takip eder</div>
+        </div>
+        <span class="tag tag-off" id="incomingPingBadge">0 Kaynak</span>
+      </div>
+      <div class="feed" id="incomingPingFeed" style="max-height:210px"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-head">
           <h2 class="panel-title">Son Ziyaret Edilen Siteler (Temiz Görünüm)</h2>
           <span class="panel-hint">Arka plan telemetrileri filtrelendi</span>
         </div>
@@ -4014,6 +4611,22 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
         </div>
         <div class="feed" id="miniEventFeed" style="max-height:280px"></div>
       </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">🛡️ Güvenli / İzole Ağ & Tor Proxy Denetleyici</h2>
+          <div class="panel-hint" id="torStatusHint">Script çalıştırmadan başlık/TLS/güvenlik başlığı analizi ve yerel Tor SOCKS5 kontrolü</div>
+        </div>
+        <span class="tag tag-off" id="torProxyBadge">Tor Kapalı</span>
+      </div>
+      <div class="toolbar" style="margin-bottom:10px">
+        <input class="search-input" id="safeBrowseUrlInput" placeholder="İncelenecek URL (örn: https://check.torproject.org veya https://example.com)">
+        <label class="toggle-lbl"><input type="checkbox" id="safeBrowseTorCheck"> Tor Proxy (9050/9150)</label>
+        <button class="btn btn-watch" onclick="runSafeBrowse()">🔍 Güvenli İncele</button>
+      </div>
+      <div id="safeBrowseResult" style="font-size:12px;color:var(--muted)">Bir adres girip <b>Güvenli İncele</b> butonuna basarak HTTPS, güvenlik başlıkları ve temiz metin özetini kontrol edebilirsiniz.</div>
     </div>
   </section>
 
@@ -6318,6 +6931,254 @@ function drawTopology() {
   ensureTopoAnimation();
 }
 
+
+async function addAutoRule() {
+  const target = ($("autoTargetInput").value || "*").trim();
+  const trigger = $("autoTriggerSelect").value;
+  const action_type = $("autoActionSelect").value;
+  const action_target = ($("autoActionTargetInput").value || "").trim();
+  try {
+    const r = await fetch("/api/automation", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action: "add", target, trigger, action_type, action_target})
+    });
+    const res = await r.json();
+    showToast(res.msg || "Kural eklendi", res.ok ? "ok" : "err");
+    $("autoTargetInput").value = "";
+    $("autoActionTargetInput").value = "";
+    update();
+  } catch (e) {}
+}
+
+async function toggleAutoRule(id) {
+  try {
+    await fetch("/api/automation", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action: "toggle", id})
+    });
+    update();
+  } catch (e) {}
+}
+
+async function deleteAutoRule(id) {
+  try {
+    await fetch("/api/automation", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action: "delete", id})
+    });
+    update();
+  } catch (e) {}
+}
+
+function renderOutageAndAutomation() {
+  if (!appData) return;
+  const osum = appData.outage_summary || {};
+  const stab = osum.stability_pct != null ? osum.stability_pct : 100;
+  const badge = $("outageStabilityBadge");
+  if (badge) {
+    badge.textContent = `%${stab} Kararlı`;
+    badge.className = "tag " + (stab >= 98 ? "tag-on" : stab >= 90 ? "tag-rogue" : "tag-blk");
+  }
+  const hint = $("outageSummaryHint");
+  if (hint) {
+    const wh = osum.worst_hour;
+    hint.textContent = wh
+      ? `Toplam ${osum.total_samples || 0} ölçüm · En yoğun kayıp/düşüş saati: ${wh.hour} (%${wh.loss_pct} kayıp, ort ${wh.avg_down_mbps} Mbps)`
+      : `Toplam ${osum.total_samples || 0} ölçüm kaydedildi`;
+  }
+  const hBox = $("hourlyOutageBox");
+  if (hBox) {
+    const rows = osum.hourly || [];
+    hBox.innerHTML = rows.length
+      ? rows.slice(-6).map(h => {
+          const okPct = Math.max(0, Math.min(100, Math.round(100 - (h.loss_pct || 0))));
+          return `<div class="bar-row">
+            <div class="bar-top">
+              <span><b>${escHtml(h.hour)}</b> <span style="color:var(--muted)">(${h.samples} ölçüm)</span></span>
+              <span class="mono"><span class="c-green">↓${h.avg_down_mbps} Mbps</span> · Ping: ${h.avg_ping_ms != null ? h.avg_ping_ms + " ms" : "-"} · Kayıp: <b class="${h.loss_pct > 0 ? 'c-red' : 'c-green'}">%${h.loss_pct}</b></span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${okPct}%;background:${h.loss_pct > 5 ? 'var(--amber)' : 'linear-gradient(90deg,var(--green),var(--cyan))'}"></div></div>
+          </div>`;
+        }).join("")
+      : '<div style="color:var(--dim);font-size:12px">Saatlik hız ve kesinti özeti için veri biriktiriliyor...</div>';
+  }
+
+  const rList = $("autoRulesList");
+  if (rList) {
+    const rules = appData.automation_rules || [];
+    const trigMap = {join: "Ağa Bağlandı", leave: "Ağdan Ayrıldı", site: "Site Ziyareti"};
+    rList.innerHTML = rules.length
+      ? rules.map(r => `<div class="site-card">
+          <div class="site-left">
+            <span class="tag ${r.enabled ? 'tag-on' : 'tag-off'}">${escHtml(trigMap[r.trigger] || r.trigger)}</span>
+            <span class="mono c-cyan">${escHtml(r.target || "*")}</span>
+            ${r.action_target ? `<span class="site-raw">${escHtml(r.action_target)}</span>` : ""}
+            <span class="feed-time">Tetik: ${r.hit_count || 0} (${escHtml(r.last_triggered || "-")})</span>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-ghost" style="padding:4px 8px;font-size:11px" onclick="toggleAutoRule('${r.id}')">${r.enabled ? "Duraklat" : "Aç"}</button>
+            <button class="btn btn-block" style="padding:4px 8px;font-size:11px" onclick="deleteAutoRule('${r.id}')">Sil</button>
+          </div>
+        </div>`).join("")
+      : '<div style="color:var(--dim);font-size:12px;padding:10px">Henüz otomasyon kuralı yok. Yukarıdan hedef IP/MAC seçip kural ekleyebilirsiniz.</div>';
+  }
+}
+
+
+
+async function triggerSpeedtest() {
+  const btn = $("btnRunSpeedtest");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/speedtest", {method: "POST"});
+    const res = await r.json();
+    showToast(res.msg || "Hız testi başlatıldı", res.ok ? "info" : "err");
+    update();
+  } catch (e) {
+    showToast("Hız testi başlatılamadı: " + e.message, "err");
+  } finally {
+    if (btn && !(appData && appData.speedtest && appData.speedtest.running)) btn.disabled = false;
+  }
+}
+
+
+async function runSafeBrowse() {
+  const inp = $("safeBrowseUrlInput");
+  const box = $("safeBrowseResult");
+  if (!inp || !box) return;
+  const url = inp.value.trim();
+  const via_tor = Boolean($("safeBrowseTorCheck") && $("safeBrowseTorCheck").checked);
+  if (!url) {
+    showToast("Lütfen bir URL girin", "err");
+    return;
+  }
+  box.textContent = "⏳ Güvenli başlık ve TLS/içerik analizi yapılıyor...";
+  try {
+    const r = await fetch("/api/safe_browse", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({url, via_tor})
+    });
+    const res = await r.json();
+    if (!res.ok) {
+      box.innerHTML = `<span class="c-red">⚠ ${escHtml(res.msg || "İstek başarısız")}</span>`;
+      return;
+    }
+    const info = res.info || {};
+    const sh = (info.security_headers || []).length ? info.security_headers.join(", ") : "Tespit edilmedi";
+    box.innerHTML = `
+      <div class="site-card" style="flex-direction:column;align-items:flex-start;gap:8px">
+        <div class="site-left">
+          <span class="tag ${info.https ? 'tag-on' : 'tag-rogue'}">${info.https ? 'HTTPS' : 'HTTP'} · ${escHtml(info.status_code || '')}</span>
+          <b style="color:var(--text)">${escHtml(info.title || '')}</b>
+          <span class="mono c-cyan">${escHtml(info.final_url || info.requested_url || '')}</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted)"><b>Sunucu:</b> <span class="mono">${escHtml(info.server || '-')}</span> · <b>Güvenlik Başlıkları:</b> ${escHtml(sh)}</div>
+        <div style="font-size:12px;color:var(--text);line-height:1.45">${escHtml(info.text_excerpt || '')}</div>
+      </div>`;
+  } catch (e) {
+    box.innerHTML = `<span class="c-red">Hata: ${escHtml(e.message)}</span>`;
+  }
+}
+
+
+let _seenPingCounts = {};
+
+function renderIncomingPings() {
+  if (!appData) return;
+  const list = appData.incoming_pings || [];
+  const badge = $("incomingPingBadge");
+  const hint = $("incomingPingSummary");
+  const box = $("incomingPingFeed");
+
+  const totalPings = list.reduce((acc, item) => acc + Number(item.count || 0), 0);
+  if (badge) {
+    badge.textContent = list.length ? `${list.length} Kaynak · ${totalPings} Ping` : "0 Kaynak";
+    badge.className = "tag " + (list.length ? "tag-blk" : "tag-off");
+  }
+  if (hint) {
+    hint.textContent = list.length
+      ? `IP adresinize (${appData.own_ip}) ping atan ${list.length} cihaz tespit edildi ve takip ediliyor.`
+      : `Kendi IP adresinize (${appData.own_ip}) henüz dışarıdan ping gelmedi.`;
+  }
+
+  list.forEach(item => {
+    const prevCnt = _seenPingCounts[item.ip] || 0;
+    const curCnt = Number(item.count || 0);
+    if (curCnt > prevCnt && prevCnt > 0) {
+      showToast(`Ping uyarısı: ${item.ip} (${item.device_name || "Cihaz"}) IP'nize ping gönderdi (#${curCnt})`, "err");
+    } else if (curCnt > 0 && prevCnt === 0) {
+      showToast(`Yeni ping kaynağı: ${item.ip} (${item.device_name || "Cihaz"}) IP'nize ping atıyor!`, "err");
+    }
+    _seenPingCounts[item.ip] = curCnt;
+  });
+
+  if (box) {
+    box.innerHTML = list.length
+      ? list.map(item => `
+          <div class="site-card">
+            <div class="site-left">
+              <span class="feed-time">${escHtml(item.last_seen || "-")}</span>
+              <span class="feed-ip">${escHtml(item.ip)}</span>
+              <span class="site-dev">${escHtml(item.device_name || item.ip)}</span>
+              <span class="site-raw">${escHtml(item.mac && item.mac !== "-" ? item.mac : "")}</span>
+              <span class="tag tag-blk">${escHtml(item.count || 1)} Ping</span>
+            </div>
+            <div class="btn-group">
+              <button class="btn btn-watch" style="padding:4px 8px;font-size:11px" onclick="openDeviceFocus('${escHtml(item.ip)}','${escHtml(item.mac || "")}',true)">Takip / Odak</button>
+              <button class="btn btn-block" style="padding:4px 8px;font-size:11px" onclick="setDeviceMode('${escHtml(item.ip)}','${escHtml(item.mac || "")}','block')">Ağdan At</button>
+            </div>
+          </div>`).join("")
+      : '<div style="color:var(--dim);font-size:12px;padding:10px">IP adresinize ping gönderen cihaz algılandığında burada listelenir ve takip edilir.</div>';
+  }
+}
+
+
+function renderTorBadge() {
+  if (!appData) return;
+  const tor = appData.tor || {};
+  const b = $("torProxyBadge");
+  if (b) {
+    b.textContent = tor.available ? `✓ ${tor.label || "Tor Aktif"}` : "Tor Kapalı";
+    b.className = "tag " + (tor.available ? "tag-on" : "tag-off");
+  }
+}
+
+
+function renderSpeedtestBadge() {
+  if (!appData) return;
+  const st = appData.speedtest || {};
+  const btn = $("btnRunSpeedtest");
+  const badge = $("speedtestResultBadge");
+  const line = $("speedtestSummaryLine");
+  if (btn) {
+    btn.disabled = Boolean(st.running);
+    btn.innerHTML = st.running
+      ? `⏳ Ölçülüyor...`
+      : `${UI_ICONS.zap} Hız Testi Başlat`;
+  }
+  if (badge) {
+    if (st.running) {
+      badge.textContent = "Hat Testi: Ölçülüyor...";
+    } else if (st.download_mbps != null || st.upload_mbps != null) {
+      badge.textContent = `↓ ${st.download_mbps ?? "-"} Mbps · ↑ ${st.upload_mbps ?? "-"} Mbps (${st.ping_ms ?? "-"} ms)`;
+    } else if (st.error) {
+      badge.textContent = "Hat Testi: Hata";
+    } else {
+      badge.textContent = "Hat Testi: Henüz yapılmadı";
+    }
+  }
+  if (line && st.last_run) {
+    line.textContent = st.error
+      ? `Son test (${st.last_run}) hatası: ${st.error}`
+      : `Son hat testi (${st.last_run} · ${st.server}): ↓ ${st.download_mbps ?? "-"} Mbps / ↑ ${st.upload_mbps ?? "-"} Mbps · Ping: ${st.ping_ms ?? "-"} ms`;
+  }
+}
+
+
 function renderNetworkDensity() {
   if (!appData) return;
   const tr = appData.traffic;
@@ -6975,6 +7836,11 @@ async function update() {
     $("sbOwn").textContent = appData.own_ip;
     $("sbScapy").textContent = appData.has_scapy ? "Aktif (Npcap)" : "Eksik";
     $("sbScapy").className = "sys-val " + (appData.has_scapy ? "ok" : "warn");
+    const vpnInf = appData.vpn || {};
+    if ($("sbVpn")) {
+      $("sbVpn").textContent = vpnInf.active ? (vpnInf.primary_iface || "Aktif") : "Kapalı";
+      $("sbVpn").className = "sys-val " + (vpnInf.active ? "ok" : "");
+    }
 
     const activeDevs = appData.devices.filter(x => x.active).length;
     const cleanSiteCount = appData.dns_logs.filter(x => !x.is_noise).length;
@@ -7026,19 +7892,23 @@ async function update() {
 
     syncTermTargets();
     renderOverviewWidgets();
+    renderOutageAndAutomation();
+    renderSpeedtestBadge();
+    renderTorBadge();
+    renderIncomingPings();
     renderNetworkDensity();
     renderDevices();
     renderRoguePanel();
     renderFocusPanel();
     renderFeeds();
 
-    const hs = appData.history;
-    drawChart("trafficChart", [{data: hs.map(x => x.d), color: "#34d399"}, {data: hs.map(x => x.u), color: "#38bdf8"}], 300, "5 dk önce");
-    drawChart("pingChart", [{data: hs.map(x => x.gw), color: "#38bdf8"}, {data: hs.map(x => x.net), color: "#fbbf24"}], 300, "5 dk önce");
+    if ($("tab-overview").classList.contains("active")) {
+      const hs = appData.history;
+      drawChart("trafficChart", [{data: hs.map(x => x.d), color: "#34d399"}, {data: hs.map(x => x.u), color: "#38bdf8"}], 300, "5 dk önce");
+      drawChart("pingChart", [{data: hs.map(x => x.gw), color: "#38bdf8"}, {data: hs.map(x => x.net), color: "#fbbf24"}], 300, "5 dk önce");
+    }
     if ($("tab-topology").classList.contains("active")) drawTopology();
     if ($("tab-audit").classList.contains("active") || (auditData && auditData.running)) {
-      fetchSessionAudit();
-    } else if (!auditData) {
       fetchSessionAudit();
     }
   } catch (e) {
@@ -7079,7 +7949,7 @@ window.addEventListener("resize", () => {
 });
 
 update();
-setInterval(update, 1000);
+setInterval(update, 2000);
 </script>
 </body>
 </html>
