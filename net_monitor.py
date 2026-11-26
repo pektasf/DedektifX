@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-net_monitor.py - NetGuard SOC v5.0
+net_monitor.py - NetGuard SOC v5.4 (AP/Sanal Ağ Ayrımı, Gerçek Rogue AP Tespiti ve Geliştirilmiş Odak Paneli)
 Sahte Wi-Fi (Rogue AP), Akıllı Site Ayrıştırma, Gelişmiş IP/Port/Banner Analizi,
 Hız Sınırlama (QoS), Hibrit Ağdan Atma (ARP + TCP RST + 802.11 Deauth) Merkezi
 """
@@ -35,7 +35,14 @@ import urllib.request
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from typing import Optional
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+try:
+    from netguard_ids import NetGuardIDS
+    HAS_IDS = True
+except Exception:
+    NetGuardIDS = None
+    HAS_IDS = False
 
 import psutil
 
@@ -81,9 +88,22 @@ DEV_HIST_LEN = 90
 CTX = {}
 EVENTS = deque(maxlen=400)
 DNS_LOGS = deque(maxlen=800)
+IDS_ALERTS = deque(maxlen=200)
 SESSION_FILE = os.path.join(LOG_DIR, "session_devices.json")
 SESSION_DEVICES = {}       # key (mac or ip) -> dict of all devices seen
 SESSION_LOCK = threading.Lock()
+BOOT_TIME_MONOTONIC = time.monotonic()
+
+
+def format_uptime(seconds: Optional[float] = None) -> str:
+    sec = max(0, int(time.monotonic() - BOOT_TIME_MONOTONIC if seconds is None else seconds))
+    days, rem = divmod(sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}g {hours:02d}:{mins:02d}:{secs:02d}"
+    return f"{hours:02d}:{mins:02d}:{secs:02d}"
+
 
 
 def load_session_devices():
@@ -453,6 +473,69 @@ def add_event(kind, msg):
 
 
 
+SECURITY_AUDIT_LOG = deque(maxlen=300)
+_SECURITY_LOCK = threading.Lock()
+
+
+def record_security_action(actor: str, action: str, target: str, status: str, detail: str = ""):
+    """Yetki gerektiren ağ/sistem işlemlerini gizlilik/güvenlik denetim izine kaydeder."""
+    ts = datetime.now().strftime("%H:%M:%S")
+    entry = {
+        "time": ts,
+        "actor": actor or "admin",
+        "action": action,
+        "target": target or "-",
+        "status": status,
+        "detail": detail or "",
+    }
+    with _SECURITY_LOCK:
+        SECURITY_AUDIT_LOG.appendleft(entry)
+    level = "uyarı" if status in ("RED", "HATA", "UYARI") else "bilgi"
+    add_event(level, f"[DENETİM/{status}] {action} -> {target}" + (f" ({detail})" if detail else ""))
+
+
+def _is_valid_probe_target(target: str) -> bool:
+    t = (target or "").strip()
+    if not t:
+        return False
+    try:
+        ipaddress.ip_address(t)
+        return True
+    except ValueError:
+        pass
+    # Allow safe hostname / domain format without spaces or shell metacharacters
+    return bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", t))
+
+
+def _check_admin_privilege_status() -> dict:
+    is_admin = False
+    if IS_WIN:
+        try:
+            import ctypes
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+    else:
+        try:
+            is_admin = (os.geteuid() == 0)
+        except Exception:
+            is_admin = False
+    return {
+        "elevated": is_admin,
+        "scapy_ready": bool(HAS_SCAPY),
+        "mode_label": "Tam Yetkili (Elevated)" if is_admin else "Standart Kullanıcı",
+    }
+
+def on_ids_alert(alert: dict):
+    """NetGuardIDS alarmlarini Olay Gunlugu ve API listesine aktarir."""
+    IDS_ALERTS.appendleft(alert)
+    sev = alert.get("severity", "HIGH")
+    atype = alert.get("type", "IDS")
+    msg = alert.get("message", "")
+    add_event("uyarı", f"[IDS/{sev}] {atype}: {msg}")
+
+
+
 AUTO_RULES_FILE = os.path.join(LOG_DIR, "automation_rules.json")
 AUTO_RULES_LOCK = threading.Lock()
 _AUTO_LAST_FIRED = {}
@@ -740,16 +823,24 @@ def send_wol(mac: str):
     return True, "Uyandırma (WoL) paketi gönderildi"
 
 
-def ping_once(ip, timeout_ms=800):
+def ping_with_ttl(ip, timeout_ms=800):
     if IS_WIN:
         cmd = ["ping", "-n", "1", "-w", str(timeout_ms), ip]
     else:
         cmd = ["ping", "-c", "1", "-W", str(max(1, timeout_ms // 1000)), ip]
     out = run(cmd, timeout_ms / 1000 + 2)
-    if not re.search(r"ttl=", out, re.I):
-        return None
-    m = re.search(r"[=<]\s*([\d.]+)\s*ms", out, re.I)
-    return float(m.group(1)) if m else 1.0
+    m_ttl = re.search(r"ttl[=:]\s*(\d+)", out, re.I)
+    if not m_ttl:
+        return None, None
+    ttl_val = int(m_ttl.group(1))
+    m_ms = re.search(r"[=<]\s*([\d.]+)\s*ms", out, re.I)
+    lat_val = float(m_ms.group(1)) if m_ms else 1.0
+    return lat_val, ttl_val
+
+
+def ping_once(ip, timeout_ms=800):
+    lat, _ = ping_with_ttl(ip, timeout_ms)
+    return lat
 
 
 def find_gateway():
@@ -1321,6 +1412,177 @@ def detect_serial_from_ip(ip: str):
     return ""
 
 
+def detect_motherboard_info(ip: str):
+    """
+    Açık servisler (UPnP/SSDP XML, HTTP/HTTPS durum & sistem API'leri, banner/başlıklar)
+    üzerinden anakart / donanım üreticisi, model adı ve seri numarası ipuçlarını arar ve
+    bulunan anakart/model verisini sorgulanabilir (NVD/referans/sorgu metni) biçimde döndürür.
+    Not: Uzak sistemde kimlik doğrulaması veya yönetim servisi (WMI/WinRM/SSH/SNMP) açık değilse
+    donanım/anakart bilgisi yalnızca açık ağ/servis/UPnP/HTTP/banner verilerinden çıkarılabilir.
+    """
+    ip = (ip or "").strip()
+    found_vendor = ""
+    found_model = ""
+    found_serial = ""
+    found_source = ""
+    found_raw = ""
+
+    if not ip:
+        return {
+            "motherboard": "-",
+            "vendor": "-",
+            "model": "-",
+            "serial": "-",
+            "source": "-",
+            "query": "",
+            "raw": "",
+        }
+
+    board_vendors = (
+        "ASUS", "ASUSTeK", "MSI", "Micro-Star", "Gigabyte", "ASRock",
+        "EVGA", "Biostar", "Supermicro", "Intel", "Lenovo", "Dell",
+        "HP", "Hewlett-Packard", "Apple", "NZXT", "Colorful", "MachCreator"
+    )
+    board_models = (
+        r"(?:PRIME|ROG\s*(?:STRIX|MAXIMUS|CROSSHAIR|ZENITH)?|TUF\s*(?:GAMING)?|PROART)"
+        r"[\s\-][A-Z0-9]{2,12}(?:-[A-Z0-9]{1,8})*",
+        r"(?:MPG|MAG|MEG|PRO)[\s\-][A-Z0-9]{2,12}(?:-[A-Z0-9]{1,8})*",
+        r"(?:AORUS|EAGLE|GAMING\s*[A-Z0-9]{1,8}|UD|B\d{3}|Z\d{3}|X\d{3}|H\d{3})[\s\-][A-Z0-9]{1,10}",
+        r"(?:TAICHI|PHANTOM\s*GAMING|STEEL\s*LEGEND|PRO\s*[A-Z0-9]{2,8})[\s\-][A-Z0-9]{1,10}",
+    )
+
+    def _inspect_text(blob: str, src_label: str):
+        nonlocal found_vendor, found_model, found_serial, found_source, found_raw
+        if not blob:
+            return
+
+        # 1. Anakart üreticisi
+        if not found_vendor:
+            for bv in board_vendors:
+                if re.search(r"\b" + re.escape(bv) + r"\b", blob, re.I):
+                    found_vendor = "ASUS" if bv.lower().startswith(("asus", "rog", "tuf", "prime")) else (
+                        "MSI" if bv.lower().startswith(("msi", "micro-star", "mpg", "mag", "meg")) else (
+                            "Gigabyte" if bv.lower() in ("gigabyte", "aorus") else (
+                                "HP" if bv.lower().startswith("hewlett") else bv
+                            )
+                        )
+                    )
+                    found_source = src_label
+                    break
+
+        # 2. Anakart model kodu / adı
+        if not found_model:
+            for mp in board_models:
+                m_mod = re.search(mp, blob, re.I)
+                if m_mod:
+                    cand_m = re.sub(r"\s+", " ", m_mod.group(0)).strip()
+                    if len(cand_m) >= 4:
+                        found_model = cand_m
+                        found_source = src_label
+                        break
+
+        # 3. Anakart / kart seri numarası alanı
+        if not found_serial:
+            ser_pats = [
+                r"(?:motherboard|baseboard|board|mainboard)[_\s-]*(?:serial|sn|no)[:=\"\s]+([A-Za-z0-9\-_.]{4,40})",
+                r"<modelName[^>]*>\s*([^<\r\n]{3,60})\s*</modelName>",
+                r'"(?:motherboard|board|mainboard|modelName)"\s*:\s*"([^"\r\n]{3,60})"',
+            ]
+            for sp in ser_pats:
+                m_s = re.search(sp, blob, re.I)
+                if m_s:
+                    val_s = re.sub(r"\s+", " ", m_s.group(1)).strip()
+                    if val_s and val_s.lower() not in ("none", "null", "unknown", "n/a"):
+                        if "modelName" in sp and not found_model:
+                            found_model = val_s
+                        elif "modelName" not in sp:
+                            found_serial = val_s
+                        found_source = src_label
+                        break
+
+        if (found_vendor or found_model or found_serial) and not found_raw:
+            found_raw = re.sub(r"\s+", " ", blob).strip()[:160]
+
+    # A) Açık HTTP / UPnP uç noktalarını kontrol et
+    paths = [
+        "/device.xml", "/description.xml", "/upnp/device.xml", "/rootDesc.xml",
+        "/api/status", "/api/v1/system/info", "/info.json", "/system/info", "/"
+    ]
+    for port in (80, 8080, 5000):
+        try:
+            with socket.create_connection((ip, port), timeout=0.25):
+                pass
+        except OSError:
+            continue
+        for pth in paths:
+            try:
+                url = f"http://{ip}:{port}{pth}"
+                req = urllib.request.Request(url, headers={"User-Agent": "NetGuard-SOC/5.0"})
+                with urllib.request.urlopen(req, timeout=0.6) as resp:
+                    hdr_txt = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
+                    body_txt = resp.read(6144).decode("utf-8", errors="ignore")
+                    _inspect_text(hdr_txt + "\n" + body_txt, f"HTTP:{port}{pth}")
+                    if found_vendor and found_model:
+                        break
+            except Exception:
+                continue
+        if found_vendor and found_model:
+            break
+
+    # B) SSDP M-SEARCH yanıtından anakart/model ipucu
+    if not (found_vendor and found_model):
+        try:
+            ssdp_req = (
+                "M-SEARCH * HTTP/1.1\r\n"
+                "HOST: 239.255.255.250:1900\r\n"
+                'MAN: "ssdp:discover"\r\n'
+                "MX: 1\r\n"
+                "ST: ssdp:all\r\n\r\n"
+            ).encode("ascii")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(0.5)
+                s.sendto(ssdp_req, (ip, 1900))
+                while True:
+                    try:
+                        data, addr = s.recvfrom(2048)
+                    except socket.timeout:
+                        break
+                    if addr and addr[0] == ip:
+                        _inspect_text(data.decode("utf-8", errors="ignore"), "SSDP:1900")
+        except Exception:
+            pass
+
+    # C) Açık port banner'larından (SSH/HTTP/HTTPS/SMB) üretici/model ipucu
+    if not (found_vendor and found_model):
+        for p_chk in (22, 80, 443, 8080):
+            try:
+                with socket.create_connection((ip, p_chk), timeout=0.35):
+                    pass
+            except OSError:
+                continue
+            ver_txt, ban_txt = probe_service_banner(ip, p_chk)
+            _inspect_text(f"{ver_txt} {ban_txt}", f"Banner:{p_chk}")
+
+    combined_parts = [x for x in (found_vendor, found_model) if x]
+    board_label = " ".join(dict.fromkeys(combined_parts)) if combined_parts else "-"
+    if found_serial and board_label != "-":
+        board_label = f"{board_label} (SN: {found_serial})"
+    elif found_serial and board_label == "-":
+        board_label = f"SN: {found_serial}"
+
+    query_str = " ".join(dict.fromkeys([x for x in (found_vendor, found_model, "motherboard") if x])) if (found_vendor or found_model) else ""
+
+    return {
+        "motherboard": board_label,
+        "vendor": found_vendor or "-",
+        "model": found_model or "-",
+        "serial": found_serial or "-",
+        "source": found_source or "-",
+        "query": query_str,
+        "raw": found_raw,
+    }
+
+
 def deep_scan_device(ip):
     """Seçilen tek IP için Nmap -sV (varsa) veya paralel dahili probe ile PORT/STATE/SERVICE/VERSION taraması yapar."""
     net_info = get_active_wifi_context(ip)
@@ -1355,48 +1617,157 @@ def deep_scan_device(ip):
     lat = ping_once(ip, 1000)
     host = hostname_of(ip)
     serial_no = detect_serial_from_ip(ip)
+    board_info = detect_motherboard_info(ip)
     return {
         "ip": ip,
         "ports": found,
         "ping_ms": lat,
         "hostname": host,
         "serial_number": serial_no or "-",
+        "motherboard": board_info.get("motherboard") or "-",
+        "motherboard_info": board_info,
         "engine": engine,
         "network_info": net_info,
     }
 
 
-def guess_type(ip, mac, vendor, host, ports, http_title, gateway, own_ip):
+def _detect_mac_label(text_blob: str, vendor_blob: str = "", ports=None, ttl: Optional[int] = None) -> str:
+    ports = ports or []
+    blob = f"{text_blob} {vendor_blob}".lower()
+    explicit_rules = [
+        ("macbook pro", "Apple MacBook Pro"),
+        ("macbook-pro", "Apple MacBook Pro"),
+        ("macbook air", "Apple MacBook Air"),
+        ("macbook-air", "Apple MacBook Air"),
+        ("macbook", "Apple MacBook"),
+        ("mbp", "Apple MacBook Pro"),
+        ("mba", "Apple MacBook Air"),
+        ("imac", "Apple iMac"),
+        ("mac-studio", "Apple Mac Studio"),
+        ("macstudio", "Apple Mac Studio"),
+        ("mac-mini", "Apple Mac mini"),
+        ("macmini", "Apple Mac mini"),
+        ("mac-pro", "Apple Mac Pro"),
+        ("macpro", "Apple Mac Pro"),
+        ("iphone", "Apple iPhone"),
+        ("ipad", "Apple iPad"),
+    ]
+    for needle, label in explicit_rules:
+        if needle in blob:
+            return label
+
+    has_macos_signal = any(k in blob for k in ("darwin", "macos", "mac-os", "macbook", "mbp", "mba", "imac", "mac-mini", "macmini", "mac-studio", "macstudio", "mac-pro", "macpro")) or (548 in ports)
+    if has_macos_signal:
+        if any(k in blob for k in ("desktop", "studio", "mini", "imac", "mac-pro", "macpro")):
+            return "Apple Mac"
+        return "Apple MacBook"
+
+    has_apple_signal = (
+        "apple" in blob
+        or "airplay" in blob
+        or "raop" in blob
+        or "companion-link" in blob
+        or (62078 in ports)
+    )
+    if has_apple_signal:
+        if any(k in blob for k in ("laptop", "notebook", "pc", "bilgisayar")):
+            return "Apple MacBook"
+        if 62078 in ports or "iphone" in blob or "ipad" in blob:
+            return "Apple iPhone / iPad"
+        return "Apple Cihaz (iPhone/Mac)"
+    return ""
+
+
+def _detect_brand_model_label(text_blob: str, vendor_blob: str = "", ports=None, ttl: Optional[int] = None):
+    ports = ports or []
+    blob = f"{text_blob} {vendor_blob}".lower()
+
+    mac_lbl = _detect_mac_label(text_blob, vendor_blob, ports=ports, ttl=ttl)
+    if mac_lbl:
+        return mac_lbl
+
+    # Model / marka ipuçları (öncelikli)
+    model_rules = [
+        ("galaxy s", "Samsung Galaxy S"),
+        ("galaxy a", "Samsung Galaxy A"),
+        ("galaxy note", "Samsung Galaxy Note"),
+        ("galaxy tab", "Samsung Galaxy Tab"),
+        ("galaxy", "Samsung Galaxy"),
+        ("redmi note", "Xiaomi Redmi Note"),
+        ("redmi", "Xiaomi Redmi"),
+        ("poco", "Xiaomi POCO"),
+        ("xiaomi", "Xiaomi Telefon"),
+        ("mi-", "Xiaomi Cihaz"),
+        ("huawei", "Huawei Cihaz"),
+        ("honor", "Honor Cihaz"),
+        ("oneplus", "OnePlus Telefon"),
+        ("oppo", "Oppo Telefon"),
+        ("vivo", "Vivo Telefon"),
+        ("realme", "Realme Telefon"),
+        ("pixel", "Google Pixel"),
+        ("thinkpad", "Lenovo ThinkPad"),
+        ("ideapad", "Lenovo IdeaPad"),
+        ("lenovo", "Lenovo PC"),
+        ("latitude", "Dell Latitude"),
+        ("inspiron", "Dell Inspiron"),
+        ("dell", "Dell PC"),
+        ("probook", "HP ProBook"),
+        ("elitebook", "HP EliteBook"),
+        ("pavilion", "HP Pavilion"),
+        ("hewlett", "HP Cihaz"),
+        ("asus", "ASUS Cihaz"),
+        ("msi", "MSI Cihaz"),
+        ("acer", "Acer Cihaz"),
+        ("surface", "Microsoft Surface"),
+        ("xbox", "Microsoft Xbox"),
+        ("playstation", "Sony PlayStation"),
+        ("bravia", "Sony Bravia TV"),
+        ("chromecast", "Google Chromecast"),
+        ("raspberry", "Raspberry Pi"),
+    ]
+    for needle, label in model_rules:
+        if needle in blob:
+            return label
+
+    if 62078 in ports or "apple" in blob:
+        return "Apple Cihaz (iPhone/Mac)"
+    if "samsung" in blob:
+        return "Samsung Cihaz"
+    if "desktop-" in blob or "win-" in blob or "laptop-" in blob or 3389 in ports:
+        return "Windows Bilgisayar"
+    if 445 in ports and ttl is not None and ttl > 64:
+        return "Windows Bilgisayar"
+    if ttl is not None:
+        if ttl <= 64 and any(k in blob for k in ("linux", "ubuntu", "debian", "centos", "rasp")):
+            return "Linux Cihaz"
+    return ""
+
+
+def guess_type(ip, mac, vendor, host, ports, http_title, gateway, own_ip, ttl=None):
     if ip == own_ip:
         return "Bu Bilgisayar (Admin)"
     if ip == gateway:
         return "Modem / Gateway"
     if http_title:
         return f"Web ({http_title})"
-    if 62078 in ports:
-        return "iPhone / iPad"
     if 554 in ports:
         return "IP Kamera"
     if 9100 in ports or 631 in ports:
         return "Yazıcı"
     if 8008 in ports or 8009 in ports:
         return "Chromecast / Smart TV"
-    h = host.lower()
-    for key, label in [("iphone", "iPhone"), ("ipad", "iPad"),
-                       ("macbook", "MacBook"), ("android", "Android Telefon"),
-                       ("galaxy", "Samsung Telefon"), ("desktop", "Masaüstü PC"),
-                       ("laptop", "Dizüstü PC"), ("tv", "Akıllı TV"),
-                       ("xbox", "Xbox"), ("playstation", "PlayStation"),
-                       ("printer", "Yazıcı"), ("esp", "IoT Cihaz")]:
-        if key in h:
-            return label
-    v = vendor.lower()
+
+    bm = _detect_brand_model_label(host or "", vendor or "", ports=ports, ttl=ttl)
+    if bm:
+        return bm
+
+    v = (vendor or "").lower()
     for key, label in VENDOR_HINTS:
         if key in v:
             return label
     if 445 in ports or 3389 in ports:
         return "Windows Bilgisayar"
-    if 22 in ports and any(k in h for k in ("linux", "ubuntu", "debian", "centos", "server", "rasp")):
+    if 22 in ports and any(k in (host or "").lower() for k in ("linux", "ubuntu", "debian", "centos", "server", "rasp")):
         return "Linux / Sunucu"
     try:
         if int(mac[1], 16) & 2:
@@ -1459,9 +1830,16 @@ class FakeWifiManager:
     def _detect_virtual_adapter(self):
         self.virtual_iface = None
         self.virtual_ip = None
+        main_iface = CTX.get("traffic").iface if CTX.get("traffic") else None
+        wlan_keys = ("wi-fi direct", "wifi direct", "hosted", "hotspot", "virtual", "yerel ağ bağlantısı*", "local area connection*")
         for n, addrs in psutil.net_if_addrs().items():
+            if n == main_iface:
+                continue
+            low_n = n.lower()
+            if not any(k in low_n for k in wlan_keys):
+                continue
             for a in addrs:
-                if a.family == socket.AF_INET and a.address.startswith("192.168.137."):
+                if a.family == socket.AF_INET and a.address and not a.address.startswith("127.") and not a.address.startswith("169.254."):
                     self.virtual_iface = n
                     self.virtual_ip = a.address
                     return
@@ -1565,12 +1943,61 @@ def extract_tls_sni(payload: bytes) -> str:
     return ""
 
 
+def get_virtual_wlan_nets():
+    """Sanal WLAN / Hotspot / Wi-Fi Direct arayüzlerinin gerçek IP ve alt ağ (netmask) bilgilerini döndürür."""
+    fw = CTX.get("fake_wifi")
+    tr = CTX.get("traffic")
+    sc = CTX.get("scanner")
+    main_iface = tr.iface if tr else None
+    v_iface_hint = fw.virtual_iface if fw else None
+    v_ip_hint = fw.virtual_ip if fw else None
+
+    nets = []
+    seen_nets = set()
+    v_ips = set()
+    if v_ip_hint:
+        v_ips.add(v_ip_hint)
+
+    wlan_keys = ("wi-fi direct", "wifi direct", "hosted", "hotspot", "virtual", "yerel ağ bağlantısı*", "local area connection*")
+    for if_name, addrs in psutil.net_if_addrs().items():
+        if if_name == main_iface:
+            continue
+        low_n = if_name.lower()
+        is_v_if = (v_iface_hint and if_name == v_iface_hint) or any(k in low_n for k in wlan_keys)
+        if not is_v_if:
+            continue
+        for a in addrs:
+            if a.family == socket.AF_INET and a.address and not a.address.startswith("127.") and not a.address.startswith("169.254."):
+                v_ips.add(a.address)
+                try:
+                    n_obj = ipaddress.ip_network(f"{a.address}/{a.netmask or '255.255.255.0'}", strict=False)
+                    if sc and n_obj == sc.net:
+                        continue
+                    s_n = str(n_obj)
+                    if s_n not in seen_nets:
+                        seen_nets.add(s_n)
+                        nets.append((if_name, a.address, n_obj))
+                except ValueError:
+                    pass
+
+    if not nets and v_ip_hint:
+        try:
+            n_obj = ipaddress.ip_network(f"{v_ip_hint}/24", strict=False)
+            if not sc or n_obj != sc.net:
+                nets.append((v_iface_hint or "VirtualWLAN", v_ip_hint, n_obj))
+        except ValueError:
+            pass
+
+    return nets, v_ips
+
+
 class DeviceInspector:
-    def __init__(self, iface, gateway_ip, own_ip, own_mac):
+    def __init__(self, iface, gateway_ip, own_ip, own_mac, ids_engine=None):
         self.iface = iface
         self.gateway_ip = gateway_ip
         self.own_ip = own_ip
         self.own_mac = own_mac.replace("-", ":").lower()
+        self.ids_engine = ids_engine
         self.modes = {}            # ip -> {"mode": "block"|"watch"|"throttle", "mac": "..."}
         self.blocked_domains = {}
         self.dev_stats = {}
@@ -1640,6 +2067,19 @@ class DeviceInspector:
             self.sniffer.start()
         except Exception as e:
             add_event("uyarı", f"Paket dinleyici başlatılamadı (Npcap kontrol edin): {e}")
+
+    def restart_sniffer(self):
+        """Adaptör yeniden başlatıldığında (örn. MAC değişimi) Scapy dinleyicisini tazeler."""
+        if not HAS_SCAPY:
+            return
+        if self.sniffer:
+            try:
+                self.sniffer.stop()
+            except Exception:
+                pass
+            self.sniffer = None
+        time.sleep(0.4)
+        self._start_sniffer()
 
     def attach_hotspot_sniffer(self, v_iface):
         if not HAS_SCAPY or not v_iface or self.hotspot_sniffer:
@@ -1765,14 +2205,21 @@ class DeviceInspector:
             )
 
     def _on_packet(self, pkt):
+        if self.ids_engine:
+            try:
+                self.ids_engine.inspect_packet(pkt)
+            except Exception:
+                pass
+
         if pkt.haslayer(ARP):
             src_ip = pkt[ARP].psrc
+            src_mac = pkt[ARP].hwsrc.replace(":", "-").upper()
             sc = CTX.get("scanner")
-            if sc and src_ip not in sc.cache and src_ip != "0.0.0.0":
-                now_m = time.monotonic()
-                if now_m - self.last_passive_scan > 3.0 and not sc.scanning:
-                    self.last_passive_scan = now_m
-                    threading.Thread(target=sc.scan, daemon=True).start()
+            if sc and src_ip and src_ip != "0.0.0.0":
+                sc.mark_packet_seen(src_ip)
+                sc.passive_observe(src_ip, src_mac, from_virtual=True)
+                if src_ip not in sc.cache:
+                    sc.request_passive_scan()
             return
 
         if not pkt.haslayer(IP) or not pkt.haslayer(Ether):
@@ -1783,6 +2230,19 @@ class DeviceInspector:
         ip_l = pkt[IP]
         src, dst = ip_l.src, ip_l.dst
         length = len(pkt)
+
+        sc_obs = CTX.get("scanner")
+        if sc_obs:
+            sc_obs.mark_packet_seen(src)
+            v_nets_now, v_ips_now = get_virtual_wlan_nets()
+            in_v_net = False
+            try:
+                addr_o = ipaddress.ip_address(src)
+                in_v_net = any(addr_o in vn for _, _, vn in v_nets_now) or (src not in (self.gateway_ip, self.own_ip) and addr_o not in sc_obs.net)
+            except ValueError:
+                in_v_net = False
+            if STEALTH_STATE.get("enabled") or in_v_net:
+                sc_obs.passive_observe(src, eth_src.replace(":", "-").upper(), from_virtual=in_v_net)
 
         if pkt.haslayer(ICMP) and dst == self.own_ip and src != self.own_ip:
             icmp_l = pkt[ICMP]
@@ -1867,7 +2327,9 @@ class DeviceInspector:
                     elif pkt.haslayer(UDP):
                         port_info = f"UDP:{pkt[UDP].dport}"
                     st = self._ensure_dev(src)
-                    st["remote_ips"].appendleft({"time": datetime.now().strftime("%H:%M:%S"), "ip": dst, "proto": port_info})
+                    st["remote_ips"].appendleft({"time": datetime.now().strftime("%H:%M:%S"),
+        "uptime_sec": int(max(0, time.monotonic() - BOOT_TIME_MONOTONIC)),
+        "uptime_str": format_uptime(), "ip": dst, "proto": port_info})
                     self._add_step(src, "CONN", f"Dış Sunucu Bağlantısı: {dst}", port_info)
 
         if pkt.haslayer(DNS) and pkt.haslayer(DNSQR) and pkt[DNS].qr == 0:
@@ -1942,6 +2404,36 @@ class DeviceInspector:
                 m = re.search(r"^Host:\s*([^\r\n:]+)", raw, re.M | re.I)
                 if m:
                     self._record_site(src, m.group(1).strip(), "HTTP")
+            except Exception:
+                pass
+
+        # Pasif mDNS (UDP 5353) / SSDP (UDP 1900) cihaz adı & marka/model keşfi
+        if pkt.haslayer(UDP) and pkt[UDP].dport in (5353, 1900):
+            try:
+                raw_udp = bytes(pkt[UDP].payload)
+                sc_ref = CTX.get("scanner")
+                if sc_ref:
+                    # .local mDNS isimlerini yakala (ör. Fatih-MacBook-Pro.local, _device-info._tcp.local)
+                    m_local = re.findall(rb"([A-Za-z0-9\-]{2,45})\.local", raw_udp)
+                    for m_item in m_local:
+                        cand_host = m_item.decode("ascii", errors="ignore").strip()
+                        low_c = cand_host.lower()
+                        if cand_host and not low_c.startswith("_") and low_c not in ("local", "device-info", "airplay", "raop", "companion-link", "sleep-proxy"):
+                            sc_ref.update_passive_identity(src, hostname=cand_host)
+                            break
+                    # mDNS TXT ve servis (_airplay, _raop, _smb) kayıtlarından model/macbook ipucu yakala
+                    m_txt = re.findall(rb"(?:model|md|fn)=([A-Za-z0-9\- _./]{2,45})", raw_udp, re.I)
+                    for t_item in m_txt:
+                        t_val = t_item.decode("utf-8", errors="ignore").strip()
+                        if t_val:
+                            sc_ref.update_passive_identity(src, model_hint=t_val)
+                    if b"_airplay" in raw_udp or b"_raop" in raw_udp or b"_companion-link" in raw_udp:
+                        sc_ref.update_passive_identity(src, model_hint="Apple Cihaz (AirPlay)")
+                    # SSDP Server / model ipuçlarını yakala
+                    txt_udp = raw_udp.decode("utf-8", errors="ignore")
+                    m_srv = re.search(r"^SERVER:\s*([^\r\n]+)", txt_udp, re.M | re.I)
+                    if m_srv:
+                        sc_ref.update_passive_identity(src, model_hint=m_srv.group(1).strip()[:70])
             except Exception:
                 pass
 
@@ -2054,22 +2546,23 @@ class DeviceInspector:
                     pass
         return self.gw_mac
 
+    
     def _target_net_ctx(self, target_ip):
-        fw = CTX.get("fake_wifi")
-        if fw and fw.active and target_ip and target_ip.startswith("192.168.137.") and not target_ip.endswith(".1"):
-            v_iface = fw.virtual_iface or self.iface
-            v_gw = fw.virtual_ip or "192.168.137.1"
-            v_mac = self.own_mac
-            try:
-                for n, addrs in psutil.net_if_addrs().items():
-                    if n == v_iface:
-                        m_addr = next((a.address.replace(":", "-").lower() for a in addrs if a.family == psutil.AF_LINK), "")
-                        if m_addr:
-                            v_mac = m_addr
-                        break
-            except Exception:
-                pass
-            return v_iface, v_gw, v_mac, True
+        v_nets, v_ips = get_virtual_wlan_nets()
+        if target_ip and target_ip not in v_ips:
+            for v_if, v_ip, v_net in v_nets:
+                try:
+                    if ipaddress.ip_address(target_ip) in v_net:
+                        v_mac = self.own_mac
+                        for n, addrs in psutil.net_if_addrs().items():
+                            if n == v_if:
+                                m_addr = next((a.address.replace(":", "-").lower() for a in addrs if a.family == psutil.AF_LINK), "")
+                                if m_addr:
+                                    v_mac = m_addr
+                                break
+                        return v_if, v_ip, v_mac, True
+                except ValueError:
+                    pass
         return self.iface, self.gateway_ip, self.own_mac, False
 
     def set_mode(self, target_ip, target_mac, mode):
@@ -2254,6 +2747,9 @@ class DeviceInspector:
     def _arp_loop(self):
         tick = 0
         while not self.stop_event.is_set():
+            if STEALTH_STATE.get("enabled"):
+                self.stop_event.wait(0.25)
+                continue
             tick += 1
             with self.lock:
                 targets = list(self.modes.items())
@@ -2313,69 +2809,237 @@ class Scanner:
         self.prev_active = set()
         self.first_scan = True
         self.scanning, self.last_scan = False, None
+        self._passive_lock = threading.Lock()
+        self.last_seen_mono = {}        # ip -> monotonic timestamp of recent ARP/IP/passive packet
+        self._scan_cooldown_sec = 8.0   # minimum seconds between passive-triggered scans
+        self._last_scan_start_mono = 0.0
+
+    def passive_observe(self, ip: str, mac: str, from_virtual: bool = False):
+        """Gizli modda veya sanal WLAN içinde gönderilen tek bir paketten bile cihazı tespit edip kaydeder."""
+        if not ip or not mac or mac in ("FF-FF-FF-FF-FF-FF", "00-00-00-00-00-00"):
+            return
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return
+        if addr.is_loopback or addr.is_multicast or str(addr) == "255.255.255.255":
+            return
+        v_nets_now, v_ips_now = get_virtual_wlan_nets()
+        in_v_sub = any(addr in vn for _, _, vn in v_nets_now) or (str(addr) in v_ips_now)
+        if not from_virtual and not in_v_sub:
+            if addr not in self.net or addr == self.net.broadcast_address or addr == self.net.network_address:
+                return
+
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._passive_lock:
+            is_new = mac not in self.known_macs
+            self.known_macs.add(mac)
+            c = self.cache.get(ip)
+            if not c or c.get("mac") != mac:
+                v = vendor_of(mac)
+                dtype = guess_type(ip, mac, v, "", [], "", self.gateway, self.own_ip)
+                c = {"mac": mac, "vendor": v, "hostname": "", "ports": [], "title": "", "type": dtype}
+                self.cache[ip] = c
+
+            aliases = load_aliases()
+            alias = aliases.get(mac, "")
+            dev_entry = {
+                "ip": ip,
+                "mac": mac,
+                "alias": alias,
+                "vendor": c["vendor"],
+                "hostname": c.get("hostname", ""),
+                "device_type": c["type"],
+                "ports": c.get("ports") or [],
+                "ping_ms": None,
+                "active": True,
+                "is_rogue_client": bool(in_v_sub or (ip.startswith("192.168.137.") and not ip.endswith(".1"))),
+                "last_seen": now,
+            }
+            existing_idx = next((idx for idx, d in enumerate(self.devices) if d["ip"] == ip), None)
+            if existing_idx is not None:
+                prev = dict(self.devices[existing_idx])
+                prev.update(dev_entry)
+                if self.devices[existing_idx].get("ping_ms") is not None:
+                    prev["ping_ms"] = self.devices[existing_idx]["ping_ms"]
+                self.devices[existing_idx] = prev
+            else:
+                self.devices.append(dev_entry)
+
+            prev_ip_for_mac = next((x.get("ip") for x in self.devices if x.get("mac") == mac and x.get("ip") != ip), None)
+            if is_new and not self.first_scan and ip != self.own_ip:
+                name = alias or c["vendor"]
+                add_event("yeni", f"Pasif keşif (sessiz): {ip} ({mac}) - {name}")
+            elif prev_ip_for_mac and not self.first_scan and ip != self.own_ip:
+                name = alias or c["hostname"] or c["vendor"]
+                add_event("bilgi", f"Sanal/Yerel IP değişimi algılandı ({mac}): {prev_ip_for_mac} -> {ip} ({name})")
+
+    def update_passive_identity(self, ip: str, hostname: str = "", model_hint: str = ""):
+        """mDNS/SSDP/NetBIOS gibi pasif yayınlardan cihaz adı veya marka/model bilgisini zenginleştirir."""
+        if not ip:
+            return
+        with self._passive_lock:
+            c = self.cache.get(ip)
+            if not c:
+                return
+            changed = False
+            if hostname and not c.get("hostname"):
+                c["hostname"] = hostname
+                changed = True
+            blob = " ".join(x for x in (hostname, model_hint, c.get("hostname", ""), c.get("vendor", "")) if x)
+            bm = _detect_brand_model_label(blob, c.get("vendor", ""), ports=c.get("ports") or [])
+            cur_t = c.get("type") or ""
+            generic_types = (
+                "", "Bilinmiyor", "Mobil Cihaz (Gizli MAC)", "Windows Bilgisayar",
+                "Apple Cihaz (iPhone/Mac)", "Apple Cihaz (Mac / iPhone)", "Apple iPhone / iPad"
+            )
+            if bm and (cur_t in generic_types or cur_t.startswith(("Bilgisayar/", "Ağ ")) or "Mobil Cihaz" in cur_t):
+                c["type"] = bm
+                changed = True
+            if changed:
+                for d in self.devices:
+                    if d.get("ip") == ip:
+                        if c.get("hostname"):
+                            d["hostname"] = c["hostname"]
+                        if c.get("type"):
+                            d["device_type"] = c["type"]
+                        break
+
+    def mark_packet_seen(self, ip: str):
+        if ip:
+            with self._passive_lock:
+                self.last_seen_mono[ip] = time.monotonic()
+
+    def has_recent_packet(self, ip: str, window_sec: float = 12.0) -> bool:
+        if not ip:
+            return False
+        with self._passive_lock:
+            ts = self.last_seen_mono.get(ip)
+            return ts is not None and (time.monotonic() - ts) <= window_sec
+
+    def request_passive_scan(self):
+        """Pasif paketlerden gelen tarama isteklerini cooldown ve tek-çalışan kilit ile sınırlar."""
+        if STEALTH_STATE.get("enabled") or self.scanning:
+            return
+        now_m = time.monotonic()
+        with self._passive_lock:
+            if (now_m - self._last_scan_start_mono) < self._scan_cooldown_sec:
+                return
+            self._last_scan_start_mono = now_m
+        threading.Thread(target=self.scan, daemon=True).start()
 
     def scan(self):
         if self.scanning:
+            add_event("bilgi", "Tarama atlandı: önceki tarama henüz sürüyor.")
             return
         self.scanning = True
+        t_start = time.monotonic()
+        with self._passive_lock:
+            self._last_scan_start_mono = t_start
         try:
             networks = [self.net]
-            # Sahte Wi-Fi (192.168.137.0/24) aktifse onu da tarama listesine ekle
             fw = CTX.get("fake_wifi")
+            insp = CTX.get("inspector")
             if fw:
-                fw._detect_virtual_adapter()
-                if fw.active or fw.virtual_ip:
-                    v_ip = fw.virtual_ip or "192.168.137.1"
+                try:
+                    fw._detect_virtual_adapter()
+                except Exception as e_fw:
+                    add_event("uyarı", f"Sanal adaptör algılama hatası: {e_fw}")
+
+            v_nets_scan, v_ips_scan = [], set()
+            try:
+                v_nets_scan, v_ips_scan = get_virtual_wlan_nets()
+            except Exception as e_vn:
+                add_event("uyarı", f"Sanal alt ağ okuma hatası: {e_vn}")
+
+            for v_if, v_ip, v_net in v_nets_scan:
+                if v_net != self.net and v_net not in networks:
+                    networks.append(v_net)
+                if insp and v_if:
                     try:
-                        hs_net = ipaddress.ip_network(f"{v_ip}/24", strict=False)
-                        if hs_net != self.net:
-                            networks.append(hs_net)
-                            insp = CTX.get("inspector")
-                            if insp and fw.virtual_iface:
-                                insp.attach_hotspot_sniffer(fw.virtual_iface)
-                    except ValueError:
-                        pass
+                        insp.attach_hotspot_sniffer(v_if)
+                    except Exception as e_sn:
+                        add_event("uyarı", f"Sanal arayüz sniffer hatası ({v_if}): {e_sn}")
 
-            hosts = []
-            for n in networks:
-                hosts.extend(str(h) for h in n.hosts())
+            if fw and (fw.active or fw.virtual_ip) and not v_nets_scan:
+                v_ip = fw.virtual_ip or "192.168.137.1"
+                try:
+                    hs_net = ipaddress.ip_network(f"{v_ip}/24", strict=False)
+                    if hs_net != self.net and hs_net not in networks:
+                        networks.append(hs_net)
+                except ValueError:
+                    pass
 
-            with ThreadPoolExecutor(64) as ex:
-                results = list(ex.map(lambda i: ping_once(i, 380), hosts))
-                ping_map = {ip: r for ip, r in zip(hosts, results) if r is not None}
-
-            ping_map[self.own_ip] = 0.0
             arp = {}
             for n in networks:
-                arp.update(read_arp(n))
+                try:
+                    arp.update(read_arp(n))
+                except Exception as e_arp:
+                    add_event("uyarı", f"ARP okuma hatası ({n}): {e_arp}")
             if self.own_mac:
                 arp[self.own_ip] = self.own_mac
 
+            hosts = []
+            for n in networks:
+                if n.num_addresses <= 256:
+                    hosts.extend(str(h) for h in n.hosts())
+                else:
+                    for k_ip in arp.keys():
+                        if k_ip not in hosts:
+                            hosts.append(k_ip)
+                    if self.gateway and self.gateway not in hosts:
+                        hosts.append(self.gateway)
+
+            ping_map, ttl_map = {}, {}
+            try:
+                with ThreadPoolExecutor(64) as ex:
+                    results = list(ex.map(lambda i: ping_with_ttl(i, 280), hosts))
+                    ping_map = {ip: r[0] for ip, r in zip(hosts, results) if r and r[0] is not None}
+                    ttl_map = {ip: r[1] for ip, r in zip(hosts, results) if r and r[1] is not None}
+            except Exception as e_pg:
+                add_event("uyarı", f"Toplu ping hatası: {e_pg}")
+
+            ping_map[self.own_ip] = 0.0
+            ttl_map[self.own_ip] = 128
+
             ips = sorted(arp, key=ipaddress.ip_address)
             aliases = load_aliases()
-
             insp_ref = CTX.get("inspector")
 
             def enrich(ip):
-                mac = arp[ip]
-                lat = ping_map.get(ip)
-                is_rogue_client = ip.startswith("192.168.137.") and not ip.endswith(".1")
-                has_pkt = bool(insp_ref and ip in insp_ref.dev_stats and (insp_ref.dev_stats[ip]["rx"] + insp_ref.dev_stats[ip]["tx"]) > 0)
-                is_act = (lat is not None) or (is_rogue_client and (ip in arp or has_pkt))
-                c = self.cache.get(ip)
-                if not c or c["mac"] != mac:
-                    c = {"mac": mac, "vendor": vendor_of(mac),
-                         "hostname": hostname_of(ip), "ports": None, "title": ""}
-                if not c["hostname"] and is_act:
-                    c["hostname"] = hostname_of(ip)
-                if c["ports"] is None and is_act:
-                    c["ports"] = open_ports(ip)
-                    c["title"] = get_http_title(ip, c["ports"])
-                c["type"] = guess_type(ip, mac, c["vendor"], c["hostname"],
-                                       c["ports"] or [], c["title"],
-                                       self.gateway, self.own_ip)
-                self.cache[ip] = c
-                return ip, c, lat, is_act, is_rogue_client
+                try:
+                    mac = arp[ip]
+                    lat = ping_map.get(ip)
+                    ttl_v = ttl_map.get(ip)
+                    is_rogue_client = bool(
+                        (ip.startswith("192.168.137.") and not ip.endswith(".1"))
+                        or (ip not in v_ips_scan and any(ipaddress.ip_address(ip) in vn for _, _, vn in v_nets_scan))
+                    )
+                    has_pkt = bool(insp_ref and ip in insp_ref.dev_stats and (insp_ref.dev_stats[ip]["rx"] + insp_ref.dev_stats[ip]["tx"]) > 0)
+                    recent_pkt = self.has_recent_packet(ip, window_sec=15.0)
+                    ping_ok = (lat is not None)
+                    ping_blocked_active = (not ping_ok) and (has_pkt or recent_pkt or is_rogue_client)
+                    is_act = ping_ok or ping_blocked_active
+                    c = self.cache.get(ip)
+                    if not c or c["mac"] != mac:
+                        c = {"mac": mac, "vendor": vendor_of(mac),
+                             "hostname": hostname_of(ip), "ports": None, "title": ""}
+                    if not c["hostname"] and is_act:
+                        c["hostname"] = hostname_of(ip)
+                    if c["ports"] is None and is_act:
+                        c["ports"] = open_ports(ip)
+                        c["title"] = get_http_title(ip, c["ports"])
+                    c["type"] = guess_type(ip, mac, c["vendor"], c["hostname"],
+                                           c["ports"] or [], c["title"],
+                                           self.gateway, self.own_ip, ttl=ttl_v)
+                    c["os_hint"] = ("Windows" if (ttl_v is not None and ttl_v > 64) else ("Apple / Linux / Mobil" if ttl_v is not None else ""))
+                    self.cache[ip] = c
+                    return ip, c, lat, is_act, is_rogue_client
+                except Exception as e_en:
+                    add_event("uyarı", f"Cihaz zenginleştirme hatası ({ip}): {e_en}")
+                    mac_fb = arp.get(ip, "-")
+                    c_fb = {"mac": mac_fb, "vendor": "Bilinmiyor", "hostname": "", "ports": [], "title": "", "type": "Bilinmiyor", "os_hint": ""}
+                    return ip, c_fb, ping_map.get(ip), False, False
 
             with ThreadPoolExecutor(32) as ex:
                 rows = list(ex.map(enrich, ips))
@@ -2400,6 +3064,8 @@ class Scanner:
                         evaluate_automation_rules("join", ip, mac, name)
                 self.known_macs.add(mac)
 
+                ping_ok_item = (lat is not None)
+                ping_closed_item = bool(is_act and not ping_ok_item)
                 dev_entry = {
                     "ip": ip,
                     "mac": mac,
@@ -2410,6 +3076,8 @@ class Scanner:
                     "ports": c["ports"] or [],
                     "ping_ms": round(lat, 1) if lat is not None else None,
                     "active": is_act,
+                    "ping_ok": ping_ok_item,
+                    "ping_closed_active": ping_closed_item,
                     "is_rogue_client": is_rogue_client,
                     "last_seen": now,
                 }
@@ -2445,6 +3113,10 @@ class Scanner:
             self.devices = new_devices
             self.last_scan = datetime.now()
             self.save()
+            elapsed = time.monotonic() - t_start
+            add_event("bilgi", f"Tarama tamamlandı ({elapsed:.1f} sn): {len(new_devices)} cihaz, {len(cur_active)} aktif")
+        except Exception as e_top:
+            add_event("uyarı", f"Tarama kritik hata: {e_top}")
         finally:
             self.scanning = False
 
@@ -2537,6 +3209,9 @@ def conn_count():
 
 def ping_loop(stats, ip, stop, interval=2.0):
     while not stop.is_set():
+        if STEALTH_STATE.get("enabled"):
+            stop.wait(1.0)
+            continue
         t0 = time.monotonic()
         stats.add(ping_once(ip, 1000))
         stop.wait(max(0.0, interval - (time.monotonic() - t0)))
@@ -2761,6 +3436,61 @@ def inspect_safe_url(raw_url: str, via_tor: bool = False):
     }
 
 
+
+def probe_target_ping_advanced(target: str, count: int = 4, timeout_ms: int = 900, tcp_port: int = 0):
+    """Hedef IP/host için ICMP ping (RTT/TTL/kayıp) ve isteğe bağlı TCP port yoklaması yapar."""
+    t = (target or "").strip()
+    if not t or not _is_valid_probe_target(t):
+        record_security_action("panel", "HEDEF_PING", t or "(boş)", "RED", "Geçersiz hedef formatı")
+        return False, "Geçersiz hedef IP veya alan adı", {}
+    cnt = max(1, min(12, int(count or 4)))
+    tmo = max(250, min(4000, int(timeout_ms or 900)))
+    prt = int(tcp_port or 0)
+
+    rtts = []
+    ttls = []
+    sent = 0
+    for _ in range(cnt):
+        sent += 1
+        lat, ttl_v = ping_with_ttl(t, timeout_ms=tmo)
+        if lat is not None:
+            rtts.append(float(lat))
+            if ttl_v is not None:
+                ttls.append(int(ttl_v))
+
+    ok_cnt = len(rtts)
+    loss_pct = round(((sent - ok_cnt) / max(1, sent)) * 100.0, 1)
+    avg_ms = round(sum(rtts) / ok_cnt, 1) if ok_cnt else None
+    min_ms = round(min(rtts), 1) if ok_cnt else None
+    max_ms = round(max(rtts), 1) if ok_cnt else None
+    jitter_ms = round(max(rtts) - min(rtts), 1) if len(rtts) > 1 else (0.0 if ok_cnt == 1 else None)
+    last_ttl = ttls[-1] if ttls else None
+
+    tcp_status = None
+    if 1 <= prt <= 65535:
+        t0 = time.monotonic()
+        try:
+            with socket.create_connection((t, prt), timeout=max(0.3, tmo / 1000.0)):
+                tcp_status = {"port": prt, "open": True, "ms": round((time.monotonic() - t0) * 1000.0, 1)}
+        except OSError as exc:
+            tcp_status = {"port": prt, "open": False, "error": str(exc)}
+
+    info = {
+        "target": t,
+        "sent": sent,
+        "received": ok_cnt,
+        "loss_pct": loss_pct,
+        "min_ms": min_ms,
+        "avg_ms": avg_ms,
+        "max_ms": max_ms,
+        "jitter_ms": jitter_ms,
+        "ttl": last_ttl,
+        "tcp": tcp_status,
+        "checked_at": datetime.now().strftime("%H:%M:%S"),
+    }
+    msg = f"{t}: {ok_cnt}/{sent} yanıt (kayıp %{loss_pct})" + (f", ort {avg_ms} ms" if avg_ms is not None else "")
+    return True, msg, info
+
 def stats_dict(s):
     last, avg, mn, mx, loss = s.summary()
     return {"last": last, "avg": avg, "min": mn, "max": mx, "loss": loss,
@@ -2843,7 +3573,7 @@ def api_data():
 
     rogue_devs = [
         x for x in devs
-        if x.get("is_rogue_client") or (x.get("ip", "").startswith("192.168.137.") and not x.get("ip", "").endswith(".1"))
+        if x.get("is_rogue_client")
     ]
     rogue_down_kbps = round(sum(x.get("down_kbps", 0.0) for x in rogue_devs), 1)
     rogue_up_kbps = round(sum(x.get("up_kbps", 0.0) for x in rogue_devs), 1)
@@ -2905,6 +3635,11 @@ def api_data():
             key=lambda x: (x.get("last_seen", ""), x.get("count", 0)),
             reverse=True,
         ),
+        "ids_active": bool(CTX.get("ids_engine")),
+        "ids_gateway": CTX["ids_engine"].gateway if CTX.get("ids_engine") else {},
+        "ids_alerts": list(IDS_ALERTS)[:100],
+        "privilege": _check_admin_privilege_status(),
+        "security_audit": list(SECURITY_AUDIT_LOG)[:80],
     }
 
 
@@ -3120,6 +3855,8 @@ def _collect_port_versions_for_ip(ip):
         "ping_ms": res.get("ping_ms"),
         "hostname": res.get("hostname") or "",
         "serial_number": res.get("serial_number") or "-",
+        "motherboard": res.get("motherboard") or "-",
+        "motherboard_info": res.get("motherboard_info") or {},
         "engine": res.get("engine") or "",
         "raw_ports": res.get("ports") or [],
     }
@@ -3181,7 +3918,7 @@ def _build_session_audit_rows():
         versions_str = a_info.get("versions_str") or d.get("versions_str") or "Henüz derin taranmadı"
         ping_val = a_info.get("ping_ms") if a_info.get("ping_ms") is not None else d.get("ping_ms")
 
-        is_rogue = bool(d.get("is_rogue_client") or (ip.startswith("192.168.137.") and not ip.endswith(".1")))
+        is_rogue = bool(d.get("is_rogue_client"))
         net_zone = f"Sahte Wi-Fi ({fw.ssid if fw else 'AP'})" if is_rogue else "Ana Ağ (LAN)"
         baglanti_durumu = "Ağda (Aktif)" if d.get("active") else "Ağdan Çıktı / Pasif"
 
@@ -3194,6 +3931,7 @@ def _build_session_audit_rows():
             "vendor": d.get("vendor") or "Bilinmiyor",
             "hostname": a_info.get("hostname") or d.get("hostname") or "-",
             "serial_number": a_info.get("serial_number") or d.get("serial_number") or "-",
+            "motherboard": a_info.get("motherboard") or d.get("motherboard") or "-",
             "network_zone": net_zone,
             "connection_status": baglanti_durumu,
             "status_history": " → ".join(d.get("status_history") or []),
@@ -3227,13 +3965,17 @@ def stop_full_session_audit():
     return True, "Tarama durduruluyor..."
 
 
-def run_full_session_audit():
-    """Sistem açılışından beri görülen TÜM cihazları sırayla derinlemesine tarar."""
+def run_full_session_audit(target_ips=None):
+    """Seçili (veya oturumdaki tüm) cihazları sırayla derinlemesine tarar."""
     if FULL_AUDIT_STATE.get("running"):
         return False, "Tam ağ denetimi zaten çalışıyor"
 
     base_rows = _build_session_audit_rows()
-    targets = [r for r in base_rows if r.get("ip")]
+    if target_ips:
+        allowed = {str(ip).strip() for ip in target_ips if str(ip).strip()}
+        targets = [r for r in base_rows if r.get("ip") in allowed]
+    else:
+        targets = [r for r in base_rows if r.get("ip")]
     FULL_AUDIT_STATE.update({
         "running": True,
         "progress": 0,
@@ -3638,6 +4380,8 @@ STEALTH_STATE = {
     "ping_hidden": False,
     "netbios_disabled": False,
     "mac_spoofed": False,
+    "ip_rotate": False,
+    "ip_rotate_interval": 45,
     "spoofed_mac": "",
     "original_mac": "",
     "last_msg": "Gizlenme kapalı",
@@ -3651,21 +4395,160 @@ def _random_unicast_mac():
     return "-".join(f"{x:02X}" for x in [b0] + rest)
 
 
+def _apply_windows_mac_spoof(iface: str, target_hex: Optional[str]) -> str:
+    """
+    Windows'ta önce Set-NetAdapter -MacAddress dener; sürücü reddederse Registry
+    NetworkAddress anahtarını yazıp adaptörü yeniden başlatır (Restart-NetAdapter).
+    target_hex=None verildiğinde MAC adresini donanım varsayılanına döndürür.
+    """
+    safe_iface = iface.replace("'", "''")
+    if target_hex:
+        ps_script = f"""
+        $ad = Get-NetAdapter -Name '{safe_iface}' -ErrorAction SilentlyContinue
+        if (-not $ad) {{ exit 1 }}
+        Set-NetAdapter -Name $ad.Name -MacAddress '{target_hex}' -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 900
+        $ad2 = Get-NetAdapter -Name '{safe_iface}' -ErrorAction SilentlyContinue
+        $cur = ($ad2.MacAddress -replace '[:-]','').ToUpper()
+        if ($cur -ne '{target_hex.upper()}') {{
+            $guid = $ad.InterfaceGuid
+            $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{{4d36e972-e325-11ce-bfc1-08002be10318}}'
+            Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object {{
+                $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+                if ($p.NetCfgInstanceId -eq $guid) {{
+                    New-ItemProperty -Path $_.PSPath -Name 'NetworkAddress' -Value '{target_hex.upper()}' -PropertyType String -Force | Out-Null
+                }}
+            }}
+            Restart-NetAdapter -Name $ad.Name -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }}
+        $ad3 = Get-NetAdapter -Name '{safe_iface}' -ErrorAction SilentlyContinue
+        Write-Output ($ad3.MacAddress)
+        """
+    else:
+        ps_script = f"""
+        $ad = Get-NetAdapter -Name '{safe_iface}' -ErrorAction SilentlyContinue
+        if (-not $ad) {{ exit 1 }}
+        $guid = $ad.InterfaceGuid
+        $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{{4d36e972-e325-11ce-bfc1-08002be10318}}'
+        Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object {{
+            $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+            if ($p.NetCfgInstanceId -eq $guid) {{
+                Remove-ItemProperty -Path $_.PSPath -Name 'NetworkAddress' -ErrorAction SilentlyContinue
+            }}
+        }}
+        Set-NetAdapter -Name $ad.Name -ResetMacAddress -Confirm:$false -ErrorAction SilentlyContinue
+        Restart-NetAdapter -Name $ad.Name -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        $ad3 = Get-NetAdapter -Name '{safe_iface}' -ErrorAction SilentlyContinue
+        Write-Output ($ad3.MacAddress)
+        """
+    return run(["powershell", "-NoProfile", "-Command", ps_script], timeout=14).strip()
+
+
+
+_ROTATE_STOP = threading.Event()
+_ROTATE_THREAD = None
+_ROTATE_LOCK = threading.Lock()
+
+
+def rotate_ip_once(iface: str):
+    """Arayüzde DHCP yenileme / yeni IP talebi tetikler ve Scanner/Inspector IP bilgisini günceller."""
+    sc = CTX.get("scanner")
+    insp = CTX.get("inspector")
+    if not iface:
+        return False, "Arayüz belirtilmedi"
+    try:
+        if IS_WIN:
+            safe_if = iface.replace("'", "''")
+            ps_dhcp = (
+                f"$ad = Get-NetAdapter -Name '{safe_if}' -ErrorAction SilentlyContinue; "
+                "if($ad){ "
+                "  $ipif = Get-NetIPInterface -InterfaceIndex $ad.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue; "
+                "  if($ipif -and $ipif.Dhcp -eq 'Enabled'){ "
+                "    ipconfig /release | Out-Null; Start-Sleep -Milliseconds 600; ipconfig /renew | Out-Null "
+                "  } "
+                "}"
+            )
+            run(["powershell", "-NoProfile", "-Command", ps_dhcp], timeout=12)
+        else:
+            run(["dhclient", "-r", iface], timeout=6)
+            run(["dhclient", iface], timeout=8)
+
+        cur_info = iface_info(name=iface)
+        new_ip = cur_info[1] if cur_info else ""
+        new_mac = (cur_info[3] if cur_info else "").upper().replace(":", "-")
+        if new_ip:
+            if sc:
+                sc.own_ip = new_ip
+                if new_mac:
+                    sc.own_mac = new_mac
+            if insp:
+                insp.own_ip = new_ip
+                if new_mac:
+                    insp.own_mac = new_mac.replace("-", ":").lower()
+            add_event("bilgi", f"IP rotasyonu tamamlandı ({iface}): Yeni IP = {new_ip}")
+            return True, f"Yeni IP: {new_ip}"
+        return False, "Yeni IP alınamadı"
+    except Exception as e:
+        return False, f"IP rotasyon hatası: {e}"
+
+
+def set_ip_rotation_loop(enable: bool, interval_sec: int = 45):
+    """Sürekli IP değiştirme döngüsünü açar/kapatır; takip ve pasif dinleme kesintisiz sürer."""
+    global _ROTATE_THREAD
+    with _ROTATE_LOCK:
+        if not enable:
+            _ROTATE_STOP.set()
+            STEALTH_STATE["ip_rotate"] = False
+            add_event("bilgi", "Sürekli IP değiştirme durduruldu.")
+            return True, "IP rotasyonu durduruldu"
+
+        _ROTATE_STOP.clear()
+        STEALTH_STATE["ip_rotate"] = True
+        STEALTH_STATE["ip_rotate_interval"] = max(15, int(interval_sec or 45))
+
+        def _loop():
+            while not _ROTATE_STOP.is_set():
+                wait_s = STEALTH_STATE.get("ip_rotate_interval", 45)
+                if _ROTATE_STOP.wait(wait_s):
+                    break
+                if not STEALTH_STATE.get("ip_rotate"):
+                    break
+                tr_ref = CTX.get("traffic")
+                if tr_ref and tr_ref.iface:
+                    rotate_ip_once(tr_ref.iface)
+
+        if not _ROTATE_THREAD or not _ROTATE_THREAD.is_alive():
+            _ROTATE_THREAD = threading.Thread(target=_loop, daemon=True)
+            _ROTATE_THREAD.start()
+        add_event("bilgi", f"Sürekli IP değiştirme aktif (her {STEALTH_STATE['ip_rotate_interval']} sn) · Takip sürüyor")
+        return True, f"Sürekli IP değiştirme aktif ({STEALTH_STATE['ip_rotate_interval']} sn)"
+
+
 def set_stealth_mode(enable: bool, spoof_mac: bool = False):
-    """Çalışılan makineyi ağ keşiflerine/ping'e karşı gizler veya normal duruma döndürür."""
+    """Çalışılan makineyi ağ keşiflerine/ping'e karşı tamamen pasif moda alır veya geri yükler."""
     tr = CTX.get("traffic")
     sc = CTX.get("scanner")
+    insp = CTX.get("inspector")
     iface = tr.iface if tr else None
 
     if enable:
         if IS_WIN:
             fw_cmd = (
-                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -ErrorAction SilentlyContinue; "
+                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_*' -ErrorAction SilentlyContinue; "
                 "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Block | Out-Null; "
-                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -Direction Inbound -Protocol ICMPv6 -IcmpType 128 -Action Block | Out-Null; "
-                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_LLMNR' -Direction Inbound -Protocol UDP -LocalPort 5355 -Action Block -ErrorAction SilentlyContinue | Out-Null"
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping6' -Direction Inbound -Protocol ICMPv6 -IcmpType 128 -Action Block | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_LLMNR_In' -Direction Inbound -Protocol UDP -LocalPort 5355 -Action Block -ErrorAction SilentlyContinue | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_LLMNR_Out' -Direction Outbound -Protocol UDP -RemotePort 5355 -Action Block -ErrorAction SilentlyContinue | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_mDNS_In' -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Block -ErrorAction SilentlyContinue | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_mDNS_Out' -Direction Outbound -Protocol UDP -RemotePort 5353 -Action Block -ErrorAction SilentlyContinue | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_NBNS_In' -Direction Inbound -Protocol UDP -LocalPort 137-138 -Action Block -ErrorAction SilentlyContinue | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_NBNS_Out' -Direction Outbound -Protocol UDP -RemotePort 137-138 -Action Block -ErrorAction SilentlyContinue | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_WSD_In' -Direction Inbound -Protocol UDP -LocalPort 3702 -Action Block -ErrorAction SilentlyContinue | Out-Null; "
+                "New-NetFirewallRule -DisplayName 'NetGuard_Stealth_WSD_Out' -Direction Outbound -Protocol UDP -RemotePort 3702 -Action Block -ErrorAction SilentlyContinue | Out-Null"
             )
-            run(["powershell", "-NoProfile", "-Command", fw_cmd], timeout=5)
+            run(["powershell", "-NoProfile", "-Command", fw_cmd], timeout=8)
             nb_cmd = (
                 "Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' | "
                 "ForEach-Object { $_ | Invoke-CimMethod -MethodName SetTcpipNetbios -Arguments @{TcpipNetbiosOptions=[uint32]2} | Out-Null }"
@@ -3679,33 +4562,47 @@ def set_stealth_mode(enable: bool, spoof_mac: bool = False):
             orig = (sc.own_mac if sc else "") or ""
             new_mac = _random_unicast_mac()
             clean_hex = new_mac.replace("-", "")
-            safe_iface = iface.replace("'", "''")
-            ps_mac = (
-                f"$ad = Get-NetAdapter -Name '{safe_iface}' -ErrorAction SilentlyContinue; "
-                f"if($ad){{ Set-NetAdapter -Name $ad.Name -MacAddress '{clean_hex}' -Confirm:$false -ErrorAction SilentlyContinue }}"
-            )
-            run(["powershell", "-NoProfile", "-Command", ps_mac], timeout=6)
-            STEALTH_STATE["mac_spoofed"] = True
-            STEALTH_STATE["spoofed_mac"] = new_mac
-            if orig:
-                STEALTH_STATE["original_mac"] = orig
-            mac_msg = f" · Geçici MAC: {new_mac}"
+            _apply_windows_mac_spoof(iface, clean_hex)
+            cur_info = iface_info(name=iface)
+            actual_mac = (cur_info[3] if cur_info else "").upper().replace(":", "-")
+            actual_ip = cur_info[1] if cur_info else (sc.own_ip if sc else "")
+            if actual_mac and actual_mac == new_mac.upper():
+                STEALTH_STATE["mac_spoofed"] = True
+                STEALTH_STATE["spoofed_mac"] = new_mac
+                if orig:
+                    STEALTH_STATE["original_mac"] = orig
+                if sc:
+                    sc.own_mac = actual_mac
+                    if actual_ip:
+                        sc.own_ip = actual_ip
+                if insp:
+                    insp.own_mac = actual_mac.replace("-", ":").lower()
+                    if actual_ip:
+                        insp.own_ip = actual_ip
+                    insp.restart_sniffer()
+                mac_msg = f" · Geçici MAC: {new_mac} (Doğrulandı)"
+            else:
+                STEALTH_STATE["mac_spoofed"] = False
+                STEALTH_STATE["spoofed_mac"] = ""
+                if insp:
+                    insp.restart_sniffer()
+                mac_msg = " · MAC maskeleme donanım/sürücü tarafından engellendi"
+                add_event("uyarı", f"MAC MASKELEME REDDEDİLDİ: '{iface}' sürücüsü donanım MAC değişimine izin vermedi (Mevcut: {actual_mac or orig or '-'})")
 
         STEALTH_STATE.update({
             "enabled": True,
             "ping_hidden": True,
             "netbios_disabled": IS_WIN,
-            "last_msg": f"Gizlenme aktif (ICMP/LLMNR/NetBIOS kısıtlı{mac_msg})",
+            "last_msg": f"Tam pasif gizlenme aktif (ICMP/LLMNR/mDNS/NetBIOS/WSD kapalı · Aktif tarama/ping durduruldu · Pasif dinleme açık{mac_msg})",
         })
-        add_event("bilgi", f"GİZLİLİK MODU AKTİF: Cihaz ağda keşiflere karşı gizlendi{mac_msg}")
+        add_event("bilgi", f"GİZLİLİK MODU AKTİF: Tüm aktif tarama/ping durduruldu, pasif dinleme sürüyor{mac_msg}")
         return True, STEALTH_STATE["last_msg"]
     else:
         if IS_WIN:
             run([
                 "powershell", "-NoProfile", "-Command",
-                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_Ping' -ErrorAction SilentlyContinue; "
-                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_LLMNR' -ErrorAction SilentlyContinue"
-            ], timeout=4)
+                "Remove-NetFirewallRule -DisplayName 'NetGuard_Stealth_*' -ErrorAction SilentlyContinue"
+            ], timeout=5)
             nb_restore = (
                 "Get-CimInstance Win32_NetworkAdapterConfiguration -Filter 'IPEnabled=True' | "
                 "ForEach-Object { $_ | Invoke-CimMethod -MethodName SetTcpipNetbios -Arguments @{TcpipNetbiosOptions=[uint32]0} | Out-Null }"
@@ -3715,22 +4612,30 @@ def set_stealth_mode(enable: bool, spoof_mac: bool = False):
             run(["sysctl", "-w", "net.ipv4.icmp_echo_ignore_all=0"], timeout=3)
 
         if STEALTH_STATE.get("mac_spoofed") and IS_WIN and iface:
-            orig_hex = (STEALTH_STATE.get("original_mac") or "").replace("-", "")
-            if orig_hex:
-                safe_iface_rst = iface.replace("'", "''")
-                ps_rst = (
-                    f"$ad = Get-NetAdapter -Name '{safe_iface_rst}' -ErrorAction SilentlyContinue; "
-                    f"if($ad){{ Set-NetAdapter -Name $ad.Name -MacAddress '{orig_hex}' -Confirm:$false -ErrorAction SilentlyContinue }}"
-                )
-                run(["powershell", "-NoProfile", "-Command", ps_rst], timeout=6)
+            _apply_windows_mac_spoof(iface, None)
+            cur_info = iface_info(name=iface)
+            restored_mac = (cur_info[3] if cur_info else (STEALTH_STATE.get("original_mac") or "")).upper().replace(":", "-")
+            restored_ip = cur_info[1] if cur_info else (sc.own_ip if sc else "")
+            if sc and restored_mac:
+                sc.own_mac = restored_mac
+                if restored_ip:
+                    sc.own_ip = restored_ip
+            if insp:
+                if restored_mac:
+                    insp.own_mac = restored_mac.replace("-", ":").lower()
+                if restored_ip:
+                    insp.own_ip = restored_ip
+                insp.restart_sniffer()
 
+        _ROTATE_STOP.set()
         STEALTH_STATE.update({
             "enabled": False,
             "ping_hidden": False,
             "netbios_disabled": False,
             "mac_spoofed": False,
+            "ip_rotate": False,
             "spoofed_mac": "",
-            "last_msg": "Gizlenme kapatıldı (normal ağ görünürlüğü geri yüklendi)",
+            "last_msg": "Gizlenme kapatıldı (normal ağ görünürlüğü ve aktif tarama geri yüklendi)",
         })
         add_event("bilgi", "GİZLİLİK MODU KAPATILDI: Normal ağ görünürlüğü geri yüklendi")
         return True, STEALTH_STATE["last_msg"]
@@ -3886,7 +4791,8 @@ class Handler(BaseHTTPRequestHandler):
                 res = json.dumps({"ok": ok, "msg": msg}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 400, res, "application/json; charset=utf-8")
             elif path == "/api/session_audit/scan":
-                ok, msg = run_full_session_audit()
+                t_ips = payload.get("target_ips") if isinstance(payload, dict) else None
+                ok, msg = run_full_session_audit(target_ips=t_ips)
                 res = json.dumps({"ok": ok, "msg": msg, "state": FULL_AUDIT_STATE}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 409, res, "application/json; charset=utf-8")
             elif path == "/api/session_audit/stop":
@@ -3918,7 +4824,13 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/stealth":
                 enable_flag = bool(payload.get("enable", False))
                 spoof_flag = bool(payload.get("spoof_mac", False))
+                rot_flag = bool(payload.get("ip_rotate", False))
+                rot_int = int(payload.get("ip_rotate_interval", 45) or 45)
                 ok, msg = set_stealth_mode(enable_flag, spoof_mac=spoof_flag)
+                if ok and enable_flag and rot_flag:
+                    set_ip_rotation_loop(True, interval_sec=rot_int)
+                elif not enable_flag or not rot_flag:
+                    set_ip_rotation_loop(False, interval_sec=rot_int)
                 res = json.dumps({"ok": ok, "msg": msg, "stealth": STEALTH_STATE}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 400, res, "application/json; charset=utf-8")
             elif path == "/api/speedtest":
@@ -3929,12 +4841,37 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg, info = inspect_safe_url(payload.get("url", ""), via_tor=bool(payload.get("via_tor", False)))
                 res = json.dumps({"ok": ok, "msg": msg, "info": info}, ensure_ascii=False).encode("utf-8")
                 self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+            elif path == "/api/target_ping":
+                ok, msg, info = probe_target_ping_advanced(
+                    payload.get("target", ""),
+                    count=payload.get("count", 4),
+                    timeout_ms=payload.get("timeout_ms", 900),
+                    tcp_port=payload.get("tcp_port", 0),
+                )
+                res = json.dumps({"ok": ok, "msg": msg, "result": info}, ensure_ascii=False).encode("utf-8")
+                self._send(200 if ok else 400, res, "application/json; charset=utf-8")
+            elif path == "/api/emergency_restore":
+                insp_ref = CTX.get("inspector")
+                if insp_ref:
+                    insp_ref.release_all()
+                set_ip_rotation_loop(False)
+                st_ok, st_msg = set_stealth_mode(False, spoof_mac=False)
+                record_security_action("panel", "ACIL_GUVENLIK_SIFIRLAMA", "Tüm Ağ & Gizlilik", "OK", st_msg)
+                res = json.dumps({"ok": True, "msg": f"Acil sıfırlama tamamlandı. {st_msg}"}, ensure_ascii=False).encode("utf-8")
+                self._send(200, res, "application/json; charset=utf-8")
             elif path == "/api/scan_now":
                 sc = CTX.get("scanner")
-                if sc and not sc.scanning:
+                if not sc:
+                    res = json.dumps({"ok": False, "msg": "Tarayıcı henüz hazır değil"}, ensure_ascii=False).encode("utf-8")
+                    self._send(400, res, "application/json; charset=utf-8")
+                elif sc.scanning:
+                    res = json.dumps({"ok": True, "running": True, "msg": "Tarama zaten devam ediyor..."}, ensure_ascii=False).encode("utf-8")
+                    self._send(200, res, "application/json; charset=utf-8")
+                else:
+                    add_event("bilgi", "Manuel ağ taraması başlatıldı...")
                     threading.Thread(target=sc.scan, daemon=True).start()
-                res = json.dumps({"ok": True, "msg": "Tarama tetiklendi"}, ensure_ascii=False).encode("utf-8")
-                self._send(200, res, "application/json; charset=utf-8")
+                    res = json.dumps({"ok": True, "running": True, "msg": "Ağ taraması başlatıldı"}, ensure_ascii=False).encode("utf-8")
+                    self._send(200, res, "application/json; charset=utf-8")
             else:
                 self._send(404, b"Not found", "text/plain")
         except Exception as e:
@@ -4395,6 +5332,10 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     <div class="nav-item" data-tab="topology" tabindex="0" title="Canlı Ağ Haritası">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><line x1="6.7" y1="7.2" x2="10.1" y2="10.3"/><line x1="17.3" y1="7.2" x2="13.9" y2="10.3"/><line x1="6.7" y1="16.8" x2="10.1" y2="13.7"/><line x1="17.3" y1="16.8" x2="13.9" y2="13.7"/></svg><span class="nav-label">Canlı Ağ Haritası</span></span>
     </div>
+    <div class="nav-item" data-tab="pings" tabindex="0" title="Gelen Pingler & IDS Savunma Alarmları">
+      <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span class="nav-label">Gelen Ping & IDS</span></span>
+      <span class="nav-badge" id="navPingIdsBadge">0</span>
+    </div>
     <div class="nav-item" data-tab="events" tabindex="0" title="Olay Günlüğü">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span class="nav-label">Olay Günlüğü</span></span>
       <span class="nav-badge" id="navEvCount">0</span>
@@ -4417,6 +5358,7 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     <div class="sys-row"><span>Bu PC</span><span class="sys-val" id="sbOwn">-</span></div>
     <div class="sys-row"><span>DPI Motoru</span><span class="sys-val" id="sbScapy">-</span></div>
     <div class="sys-row"><span>VPN Durumu</span><span class="sys-val" id="sbVpn">Kapalı</span></div>
+    <div class="sys-row"><span>Çalışma Süresi</span><span class="sys-val c-cyan" id="sbUptime">00:00:00</span></div>
   </div>
 </aside>
 
@@ -4429,7 +5371,8 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     <div class="top-actions">
       <button class="btn btn-ghost" id="btnStealthToggle" onclick="toggleStealthMode()" title="Ağda ping ve keşiflere karşı gizlen"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg> Ağda Gizlen</button>
       <label class="toggle-lbl" title="Gizlenirken geçici MAC maskelemesi uygula"><input type="checkbox" id="stealthMacCheck"> MAC Maskele</label>
-      <button class="btn btn-ghost" onclick="triggerScan()"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg> Şimdi Tara</button>
+      <label class="toggle-lbl" title="Gizlenirken periyodik DHCP/IP yenilemesi dener"><input type="checkbox" id="stealthIpRotCheck"> Sürekli IP</label>
+      <button class="btn btn-ghost" id="btnScanNow" onclick="triggerScan()"><svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg> Şimdi Tara</button>
       <a class="btn btn-ghost" href="/api/export_dns.csv"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Site Raporu (CSV)</a>
       <a class="btn btn-ghost" href="/api/export_vulns.csv"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg> Zafiyet Raporu (CSV)</a>
       <div class="status-pill">
@@ -4532,7 +5475,17 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     </div>
 
     <div class="grid-2">
-      <div class="panel">
+      <div class="panel" style="margin-bottom:20px">
+      <div class="panel-head" style="margin-bottom:10px">
+        <div>
+          <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg> Ağdaki Cihaz Sayıları ve Tür Dağılımı</h2>
+          <div class="panel-hint">Ping ve paket hareketine göre aktif/pasif ayrımı · Not: Firewall kapalı veya host adı yayınlanmayan cihazlarda laptop/PC ayrımı tahminidir</div>
+        </div>
+      </div>
+      <div id="devTypeSummaryBox" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;font-size:12px"></div>
+    </div>
+
+    <div class="panel">
         <div class="panel-head">
           <h2 class="panel-title"><svg class="ico" viewBox="0 0 24 24"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg> En Çok Veri Harcayan Cihazlar</h2>
           <span class="panel-hint">Anlık & Toplam Trafik</span>
@@ -4585,17 +5538,6 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       </div>
     </div>
 
-    <div class="panel" style="margin-bottom:20px">
-      <div class="panel-head">
-        <div>
-          <h2 class="panel-title">🚨 Gelen Ping Takibi (IP'nize Ping Gönderen Cihazlar)</h2>
-          <div class="panel-hint" id="incomingPingSummary">Kendi IP adresinize gelen ICMP ping isteklerini ve gönderen cihazları takip eder</div>
-        </div>
-        <span class="tag tag-off" id="incomingPingBadge">0 Kaynak</span>
-      </div>
-      <div class="feed" id="incomingPingFeed" style="max-height:210px"></div>
-    </div>
-
     <div class="grid-2">
       <div class="panel">
         <div class="panel-head">
@@ -4645,6 +5587,7 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
         <input class="search-input" id="devSearch" placeholder="IP, MAC, özel isim, üretici, cihaz türü veya son site ara...">
         <button class="filter-btn active" data-filter="all">Tümü</button>
         <button class="filter-btn" data-filter="active">Sadece Aktifler</button>
+        <button class="filter-btn" data-filter="passive">Pasif / Ayrılanlar</button>
         <button class="filter-btn" data-filter="controlled">İzlenen / Kısıtlananlar</button>
         <span class="dev-count-hint" id="devCountHint"></span>
       </div>
@@ -4729,6 +5672,9 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
             <div class="toolbar" style="margin-bottom:8px">
               <input class="search-input" id="blockDomainInput" placeholder="Engellenecek site (örn: facebook.com, youtube.com)">
               <button class="btn btn-block" onclick="addBlockedDomain()">Siteyi Engelle</button>
+              <button class="btn btn-ghost" style="padding:7px 10px;font-size:11.5px" onclick="quickBlockPreset('youtube.com')">+ YouTube</button>
+              <button class="btn btn-ghost" style="padding:7px 10px;font-size:11.5px" onclick="quickBlockPreset('tiktok.com')">+ TikTok</button>
+              <button class="btn btn-ghost" style="padding:7px 10px;font-size:11.5px" onclick="quickBlockPreset('instagram.com')">+ Instagram</button>
             </div>
             <div id="blockedDomainsList" style="display:flex;gap:6px;flex-wrap:wrap"></div>
           </div>
@@ -4959,7 +5905,21 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       </div>
 
       <div class="topo-controls">
-        <input class="search-input" id="topoSearch" placeholder="Haritada IP, isim, MAC veya tür ara...">
+        <input class="search-input" id="topoSearch" placeholder="Haritada IP, isim, MAC, marka veya tür ara...">
+        <select class="dev-select" id="topoBrandFilter" style="min-width:165px;max-width:215px;padding:7.5px 11px;font-size:12px" onchange="onTopoFilterChange()">
+          <option value="all">Tüm Markalar / Türler</option>
+          <option value="apple">💻📱 Apple (MacBook / iPhone / Mac)</option>
+          <option value="samsung">📱 Samsung</option>
+          <option value="xiaomi">📱 Xiaomi / POCO / Redmi</option>
+          <option value="android">📱 Diğer Android (Huawei/Oppo/Vivo)</option>
+          <option value="windows">🖥️ Windows PC</option>
+          <option value="network">🌐 Ağ / Modem / AP</option>
+          <option value="iot">🏠 IoT / TV / Kamera / Yazıcı</option>
+        </select>
+        <label class="toggle-lbl">
+          <input type="checkbox" id="topoGroupByBrand" onchange="onTopoFilterChange()">
+          Marka/Cihaza Göre Ayır
+        </label>
         <label class="toggle-lbl">
           <input type="checkbox" id="topoOnlyActive" checked onchange="onTopoFilterChange()">
           Sadece Aktifler
@@ -4968,6 +5928,8 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
           <input type="checkbox" id="topoShowLabels" onchange="drawTopology()">
           Etiketleri Artır
         </label>
+        <button class="filter-btn" id="topoFreezeBtn" onclick="toggleTopoFreeze()" title="Mevcut görünümü ve yakalanan cihaz alanını dondurur"><svg class="ico ico-sm" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg> Alanı Dondur</button>
+        <button class="btn btn-watch" id="topoScanAreaBtn" onclick="scanTopoAreaDevices()" title="Bu alanda yakalanan cihazların tamamını derinlemesine tarar"><svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg> Alanı Tara</button>
         <button class="filter-btn" id="topoSimBtn" onclick="toggleTopoSim500()" title="Gerçek ağa dokunmadan 500 cihazlık ölçek testini önizler"><svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3"/></svg> 500 Cihaz Önizleme</button>
         <span class="dev-count-hint" id="topoStatsHint"></span>
       </div>
@@ -5008,6 +5970,68 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       </div>
     </div>
   </section>
+
+  <!-- TAB: GELEN PINGLER & IDS SAVUNMA -->
+  <section class="section" id="tab-pings">
+    <div class="panel" style="margin-bottom:20px">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">🎯 Hedef Merkezli Ping, Gecikme (RTT/Jitter) & TCP Yoklama</h2>
+          <div class="panel-hint">Ağdaki bir cihazı seçip çoklu ping, TTL/jitter ve isteğe bağlı TCP port yanıtı ölçün</div>
+        </div>
+        <span class="tag tag-off" id="targetPingBadge">Hazır</span>
+      </div>
+      <div class="toolbar" style="margin-bottom:10px">
+        <select class="dev-select" id="targetPingSelect" style="min-width:210px;max-width:280px" onchange="onTargetPingSelectChange()">
+          <option value="">Cihaz Seç veya IP Yaz...</option>
+        </select>
+        <input class="search-input" id="targetPingIpInput" style="min-width:165px;max-width:210px" placeholder="Hedef IP (örn: 192.168.110.1)">
+        <select class="dev-select" id="targetPingCountSelect" style="min-width:110px;max-width:130px">
+          <option value="2">2 Paket</option>
+          <option value="4" selected>4 Paket</option>
+          <option value="8">8 Paket</option>
+        </select>
+        <input class="search-input" id="targetPingPortInput" style="min-width:120px;max-width:145px" placeholder="TCP Port (opsiyonel)">
+        <button class="btn btn-watch" id="btnRunTargetPing" onclick="runTargetPing()">📡 Hedefe Ping At</button>
+      </div>
+      <div id="targetPingResult" style="font-size:12px;color:var(--muted)">Bir hedef seçin ve <b>Hedefe Ping At</b> butonuna basın.</div>
+    </div>
+
+    <div class="panel" style="margin-bottom:20px">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">🚨 Gelen Ping Takibi (IP'nize Ping Gönderen Cihazlar)</h2>
+          <div class="panel-hint" id="incomingPingSummary">Kendi IP adresinize gelen ICMP ping isteklerini ve gönderen cihazları gerçek zamanlı takip eder</div>
+        </div>
+        <span class="tag tag-off" id="incomingPingBadge">0 Kaynak</span>
+      </div>
+      <div class="feed" id="incomingPingFeed" style="max-height:340px"></div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">🛡️ Pasif Savunma & IDS Alarmları (Evil Twin / ARP / DHCP / DNS)</h2>
+          <div class="panel-hint" id="idsStatusSummary">NetGuardIDS motoru durumu kontrol ediliyor...</div>
+        </div>
+        <span class="tag tag-off" id="idsStatusBadge">IDS BEKLENİYOR</span>
+      </div>
+      <div class="feed" id="idsAlertsFeed" style="max-height:360px"></div>
+    </div>
+  <div class="panel" style="margin-top:20px">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">🔐 Güvenlik, Yetki Durumu ve Denetim İzi</h2>
+        <div class="panel-hint" id="privStatusHint">Yetki ve gizlilik durumu kontrol ediliyor...</div>
+      </div>
+      <div class="btn-group">
+        <span class="tag tag-off" id="privStatusBadge">Yetki Kontrolü</span>
+        <button class="btn btn-block" onclick="runEmergencyRestore()">🛡️ Acil Güvenli Sıfırlama</button>
+      </div>
+    </div>
+    <div class="feed" id="securityAuditFeed" style="max-height:240px"></div>
+  </div>
+</section>
 
   <!-- TAB 7: OLAY GÜNLÜĞÜ -->
   <section class="section" id="tab-events">
@@ -5325,11 +6349,45 @@ function toggleDnsPause() {
   $("pauseDnsBtn").innerHTML = dnsPaused ? `${UI_ICONS.play} Akışı Devam Ettir` : `${UI_ICONS.pause} Akışı Duraklat`;
 }
 
+let _scanPollTimer = null;
+
+function _setScanBtnBusy(busy) {
+  const btn = $("btnScanNow");
+  if (!btn) return;
+  btn.disabled = busy;
+  btn.innerHTML = busy
+    ? `⏳ Taranıyor...`
+    : `<svg class="ico ico-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg> Şimdi Tara`;
+}
+
+function _startScanPolling() {
+  if (_scanPollTimer) clearInterval(_scanPollTimer);
+  let ticks = 0;
+  _scanPollTimer = setInterval(async () => {
+    ticks++;
+    await update();
+    const stillScanning = Boolean(appData && appData.scanning);
+    _setScanBtnBusy(stillScanning);
+    if (!stillScanning || ticks >= 25) {
+      clearInterval(_scanPollTimer);
+      _scanPollTimer = null;
+      _setScanBtnBusy(false);
+    }
+  }, 800);
+}
+
 async function triggerScan() {
+  _setScanBtnBusy(true);
   try {
-    await fetch("/api/scan_now", {method: "POST"});
-    update();
-  } catch (e) {}
+    const r = await fetch("/api/scan_now", {method: "POST"});
+    const res = await r.json().catch(() => ({}));
+    showToast(res.msg || "Ağ taraması başlatıldı", res.ok !== false ? "info" : "err");
+    await update();
+    _startScanPolling();
+  } catch (e) {
+    _setScanBtnBusy(false);
+    showToast("Tarama başlatılamadı: " + e.message, "err");
+  }
 }
 
 
@@ -5390,6 +6448,8 @@ async function runDeepScan() {
           <span><b style="color:var(--muted)">Wi-Fi Adaptörü:</b> <span class="mono" style="color:var(--text)">${escHtml(ni.adapter || ni.iface || "-")}</span></span>
           <span style="color:var(--border-hi)">|</span>
           <span><b style="color:var(--muted)">Seri No:</b> <span class="mono c-green">${escHtml(d.serial_number || "-")}</span></span>
+          <span style="color:var(--border-hi)">|</span>
+          <span><b style="color:var(--muted)">Anakart:</b> <span class="mono c-amber">${escHtml(d.motherboard || "-")}</span>${d.motherboard_info && d.motherboard_info.query ? ` <button class="btn btn-ghost" style="padding:2px 7px;font-size:10.5px;margin-left:4px" onclick="searchCvesInPanel('${escHtml(d.motherboard_info.query.replace(/'/g, "\'"))}','Anakart','Motherboard','${escHtml((d.motherboard || '').replace(/'/g, "\'"))}')">Anakart Sorgula</button>` : ""}</span>
           <span style="color:var(--border-hi)">|</span>
           <span><b style="color:var(--muted)">Motor:</b> <span class="port-badge" style="margin:0">${escHtml(d.engine || "Active Probe")}</span></span>
           <span style="margin-left:auto;color:var(--dim)" class="mono">${d.ping_ms != null ? d.ping_ms + " ms" : "Ping kapalı"}</span>
@@ -5700,6 +6760,11 @@ async function setDeviceMode(ip, mac, mode, doRefresh = true) {
   }
 }
 
+async function quickBlockPreset(dom) {
+  if (!focusIp) return;
+  await toggleDomainBlock(focusIp, dom, "add");
+}
+
 async function addBlockedDomain() {
   if (!focusIp) return;
   const inp = $("blockDomainInput");
@@ -5781,6 +6846,8 @@ const TOPO_PAGE_SIZE = 60;
 
 const topoState = {
   layout: "cluster",       // "cluster" (Canlı Sinir Ağı) | "tree" | "matrix"
+  frozen: false,           // true = görünüm/alan donduruldu (canlı yenileme bozmaz)
+  frozenSnapshot: null,    // dondurulan görünümdeki cihaz/grup listesi
   focusedGroup: null,      // null = Tüm Ağ, string = kategori odak
   page: 0,
   sim500: false,
@@ -5862,9 +6929,86 @@ function generateSim500Devices() {
 }
 
 function getTopoDevicesSource() {
+  if (topoState.frozen && Array.isArray(topoState.frozenSnapshot)) return topoState.frozenSnapshot;
   if (topoState.sim500) return generateSim500Devices();
   return appData ? appData.devices : [];
 }
+
+function getCapturedAreaDevices() {
+  if (topoState.frozen && Array.isArray(topoState.frozenSnapshot)) {
+    return topoState.frozenSnapshot;
+  }
+  const onlyActive = $("topoOnlyActive") ? $("topoOnlyActive").checked : false;
+  const q = ($("topoSearch") ? $("topoSearch").value : "").trim().toLowerCase();
+  const brandFlt = $("topoBrandFilter") ? $("topoBrandFilter").value : "all";
+  const source = getTopoDevicesSource();
+  const gwIp = appData ? appData.gateway : "";
+  const ownIp = appData ? appData.own_ip : "";
+
+  return source.filter(d => {
+    if (!d || !d.ip || d.ip === gwIp) return false;
+    if (onlyActive && !(d.active || d.control_mode !== "normal" || d.ip === ownIp)) return false;
+    if (!matchesBrandFilter(d, brandFlt)) return false;
+    if (topoState.focusedGroup && getTopoCategory(d) !== topoState.focusedGroup) return false;
+    if (q) {
+      const hay = [d.ip, d.mac, d.display_name, d.vendor, d.device_type, d.hostname].join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function toggleTopoFreeze() {
+  const btn = $("topoFreezeBtn");
+  if (!topoState.frozen) {
+    const snap = getCapturedAreaDevices().map(d => ({...d}));
+    topoState.frozen = true;
+    topoState.frozenSnapshot = snap;
+    if (btn) {
+      btn.classList.add("active");
+      btn.innerHTML = `${UI_ICONS.play} Alan Dondu (Aç)`;
+    }
+    showToast(`Alan donduruldu (${snap.length} cihaz yakalandı). Canlı analiz bu alanı bozmaz.`, "ok");
+  } else {
+    topoState.frozen = false;
+    topoState.frozenSnapshot = null;
+    if (btn) {
+      btn.classList.remove("active");
+      btn.innerHTML = `${UI_ICONS.pause} Alanı Dondur`;
+    }
+    showToast("Alan kilidi açıldı, canlı akışa dönüldü.", "info");
+    drawTopology();
+  }
+}
+
+async function scanTopoAreaDevices() {
+  if (topoState.sim500) {
+    showToast("500 Cihaz Önizleme modunda gerçek tarama başlatılmaz", "info");
+    return;
+  }
+  const captured = getCapturedAreaDevices();
+  const ips = [...new Set(captured.map(d => d.ip).filter(Boolean))];
+  if (!ips.length) {
+    showToast("Bu alanda taranacak cihaz bulunamadı", "err");
+    return;
+  }
+  if (!topoState.frozen) {
+    toggleTopoFreeze();
+  }
+  try {
+    const r = await fetch("/api/session_audit/scan", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({target_ips: ips})
+    });
+    const res = await r.json().catch(() => ({}));
+    showToast(res.msg || `${ips.length} cihaz taranıyor...`, res.ok !== false ? "ok" : "err");
+    switchTab("audit");
+  } catch (e) {
+    showToast("Alan taraması başlatılamadı: " + e.message, "err");
+  }
+}
+
 
 function toggleTopoSim500() {
   topoState.sim500 = !topoState.sim500;
@@ -5880,13 +7024,56 @@ function toggleTopoSim500() {
   drawTopology();
 }
 
+function extractBrandGroupName(d) {
+  const s = `${d.device_type || ""} ${d.vendor || ""} ${d.hostname || ""}`.toLowerCase();
+  const ports = d.ports || [];
+  if (/macbook|mbp|mba|imac|mac-mini|macmini|mac-studio|macstudio|mac-pro|darwin|macos|mac-os/.test(s) || ports.includes(548)) {
+    if (/macbook\s*pro|mbp/.test(s)) return "Apple · MacBook Pro";
+    if (/macbook\s*air|mba/.test(s)) return "Apple · MacBook Air";
+    if (/imac|mac-mini|macmini|mac-studio|macstudio|mac-pro/.test(s)) return "Apple · iMac / Mac";
+    return "Apple · MacBook / Mac";
+  }
+  if (/iphone|ipad|apple|62078/.test(s) || ports.includes(62078)) {
+    if (/iphone/.test(s)) return "Apple · iPhone";
+    if (/ipad/.test(s)) return "Apple · iPad";
+    return "Apple · iPhone / iPad";
+  }
+  if (/galaxy|samsung/.test(s)) return "Samsung";
+  if (/redmi|poco|xiaomi|mi-/.test(s)) return "Xiaomi / POCO";
+  if (/huawei|honor/.test(s)) return "Huawei / Honor";
+  if (/oppo|vivo|realme|oneplus|pixel|android/.test(s)) return "Diğer Android";
+  if (/thinkpad|ideapad|lenovo/.test(s)) return "Lenovo PC";
+  if (/latitude|inspiron|dell/.test(s)) return "Dell PC";
+  if (/probook|elitebook|pavilion|hewlett|hp/.test(s)) return "HP PC";
+  if (/asus|msi|acer|surface|desktop-|win-|windows|3389/.test(s)) return "Windows / PC";
+  if (/modem|router|access point|ağ cihazı|ruijie|zyxel|tp-link|ubiquiti|mikrotik|^rap\d/.test(s)) return "Ağ & AP";
+  return d.device_type && d.device_type !== "Bilinmiyor" ? d.device_type : "Diğer / IoT";
+}
+
+function matchesBrandFilter(d, flt) {
+  if (!flt || flt === "all") return true;
+  const s = `${d.device_type || ""} ${d.vendor || ""} ${d.hostname || ""}`.toLowerCase();
+  const ports = d.ports || [];
+  if (flt === "apple") return /iphone|ipad|macbook|mbp|mba|imac|mac-mini|macmini|mac-studio|mac-pro|darwin|macos|apple/.test(s) || ports.includes(62078) || ports.includes(548);
+  if (flt === "samsung") return /galaxy|samsung/.test(s);
+  if (flt === "xiaomi") return /redmi|poco|xiaomi|mi-/.test(s);
+  if (flt === "android") return /huawei|honor|oppo|vivo|realme|oneplus|pixel|android/.test(s) && !/galaxy|samsung|redmi|poco|xiaomi/.test(s);
+  if (flt === "windows") return /windows|desktop-|win-|thinkpad|ideapad|lenovo|latitude|inspiron|dell|probook|elitebook|pavilion|hewlett|asus|msi|acer|surface/.test(s) || ports.includes(445) || ports.includes(3389);
+  if (flt === "network") return /modem|router|access point|ağ cihazı|ruijie|zyxel|tp-link|ubiquiti|mikrotik/.test(s);
+  if (flt === "iot") return /kamera|yazıcı|chromecast|tv|xbox|playstation|iot|tuya|esp/.test(s) || ports.includes(554) || ports.includes(9100);
+  return true;
+}
+
 function getTopoCategory(d) {
   const ownIp = appData ? appData.own_ip : "";
   if (d.ip === ownIp) return "Yönetici (Bu PC)";
-  if (d.is_rogue_client) return "Sahte Wi-Fi";
+  if (d.is_rogue_client) return "Sanal Hotspot / AP";
+  const byBrand = $("topoGroupByBrand") && $("topoGroupByBrand").checked;
+  if (byBrand) return extractBrandGroupName(d);
   const s = `${d.device_type || ""} ${d.vendor || ""} ${d.hostname || ""}`.toLowerCase();
-  if (/iphone|ipad|android|mobil|telefon|tablet|galaxy|redmi|xiaomi|huawei|oppo|vivo/.test(s)) return "Mobil Cihazlar";
-  if (/pc|bilgisayar|windows|macbook|mac|desktop|laptop|intel|realtek/.test(s)) return "Bilgisayarlar";
+  if (/macbook|mbp|mba|imac|mac-mini|macmini|mac-studio|darwin|macos|mac-os|laptop|notebook|desktop-|win-|windows|pc|bilgisayar|intel|realtek|lenovo|dell|asus|msi|acer/.test(s)) return "Bilgisayarlar";
+  if (/iphone|ipad|android|mobil|telefon|tablet|galaxy|redmi|xiaomi|huawei|oppo|vivo|oneplus|pixel/.test(s)) return "Mobil Cihazlar";
+  if (/apple/.test(s) && !/62078/.test((d.ports || []).join(","))) return "Bilgisayarlar";
   if (/modem|router|access point|ağ cihazı|ruijie|zyxel|tp-link|ubiquiti|mikrotik|^rap\d/.test(s)) return "Ağ & AP";
   return "Diğer / IoT";
 }
@@ -6102,6 +7289,64 @@ function bindTopoEvents() {
   });
 }
 
+
+function computeDevRttStats(d) {
+  if (!d) return { last: null, avg: null, jitter: null, tier: "Bilinmiyor", badgeCls: "tag-off" };
+  const lastVal = (d.ping_ms != null && !isNaN(Number(d.ping_ms))) ? Number(d.ping_ms) : null;
+  const hist = Array.isArray(d.history) ? d.history : [];
+  const pVals = hist.map(h => (h && h.ping != null && !isNaN(Number(h.ping))) ? Number(h.ping) : null).filter(v => v != null);
+  if (lastVal != null && !pVals.length) pVals.push(lastVal);
+  const avgVal = pVals.length ? Number((pVals.reduce((a, b) => a + b, 0) / pVals.length).toFixed(1)) : lastVal;
+  const jitterVal = pVals.length > 1 ? Number((Math.max(...pVals) - Math.min(...pVals)).toFixed(1)) : (lastVal != null ? 0.0 : null);
+
+  let tier = d.active ? "Yerel / Doğrudan Erişilebilir" : "Pasif / Uyku";
+  let badgeCls = d.active ? "tag-on" : "tag-off";
+  if (lastVal != null) {
+    if (lastVal <= 15 && (jitterVal == null || jitterVal <= 10)) {
+      tier = "Çok Hızlı / Düşük Gecikme";
+      badgeCls = "tag-on";
+    } else if (lastVal <= 60) {
+      tier = "Orta Gecikme (AP/Yük)";
+      badgeCls = "tag-watch";
+    } else {
+      tier = "Yüksek Gecikme / Dalgalı";
+      badgeCls = "tag-rogue";
+    }
+  }
+  return { last: lastVal, avg: avgVal, jitter: jitterVal, tier, badgeCls };
+}
+
+function getDevProximityZone(d) {
+  if (!d || !appData) return "Yerel Ağ";
+  if (d.ip === appData.own_ip) return "Ana Cihaz (Bu PC)";
+  if (d.ip === appData.gateway) return "Modem / Ağ Geçidi";
+  if (d.is_rogue_client) return (appData.fake_wifi && appData.fake_wifi.active) ? "Sahte Wi-Fi Ağı" : "Sanal Hotspot / AP";
+  const subPrefix = (appData.network || "").split("/")[0].split(".").slice(0, 3).join(".");
+  const ipPrefix = (d.ip || "").split(".").slice(0, 3).join(".");
+  if (subPrefix && ipPrefix && subPrefix !== ipPrefix) return `Farklı Alt Ağ (${ipPrefix}.x)`;
+  return `Ana Yerel Ağ (${appData.network || "LAN"})`;
+}
+
+function renderDevProximityCard(d) {
+  const st = computeDevRttStats(d);
+  const zone = getDevProximityZone(d);
+  const lastTxt = st.last != null ? `${st.last} ms` : "Yanıt yok";
+  const avgTxt = st.avg != null ? `${st.avg} ms` : "-";
+  const jitTxt = st.jitter != null ? `${st.jitter} ms` : "-";
+  return `
+    <div style="margin-top:12px;padding:10px 12px;background:#080c17;border:1px solid var(--border);border-radius:10px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+        <span style="font-size:11.5px;font-weight:700;color:var(--text)">📡 Ağ Yakınlığı ve Gecikme (RTT)</span>
+        <span class="tag ${st.badgeCls}">${escHtml(st.tier)}</span>
+      </div>
+      <div class="topo-kv"><span>Bölge / Segment</span><span class="mono c-cyan">${escHtml(zone)}</span></div>
+      <div class="topo-kv"><span>Son / Ort. Ping</span><span class="mono">${escHtml(lastTxt)} / ${escHtml(avgTxt)}</span></div>
+      <div class="topo-kv" style="border-bottom:none"><span>Dalgalanma (Jitter)</span><span class="mono">${escHtml(jitTxt)}</span></div>
+      <div style="font-size:10.5px;color:var(--dim);margin-top:4px;line-height:1.35">Not: Ağ üzerinden kesin metre/oda mesafesi ölçülemez; bu değerler ağ gecikmesi ve segment yakınlığını gösterir.</div>
+    </div>
+  `;
+}
+
 function renderTopoInspector(force = false) {
   const box = $("topoInspector");
   if (!box || !appData) return;
@@ -6178,7 +7423,9 @@ function renderTopoInspector(force = false) {
     <div>
       <div class="topo-kv"><span>IP Adresi</span><span class="mono c-cyan">${escHtml(d.ip)}</span></div>
       <div class="topo-kv"><span>MAC Adresi</span><span class="mono">${escHtml(d.mac)}</span></div>
-      <div class="topo-kv"><span>Üretici</span><span>${escHtml(d.vendor)}</span></div>
+      <div class="topo-kv"><span>Marka / Model / Tür</span><span class="c-cyan" style="font-weight:600">${escHtml(d.device_type)}</span></div>
+      <div class="topo-kv"><span>Üretici (OUI)</span><span>${escHtml(d.vendor)}</span></div>
+      ${d.os_hint ? `<div class="topo-kv"><span>OS İpucu (TTL)</span><span class="mono">${escHtml(d.os_hint)}</span></div>` : ""}
       <div class="topo-kv"><span>Gecikme (Ping)</span><span class="mono ${d.ping_ms != null ? msCls(d.ping_ms) : ""}">${d.ping_ms != null ? d.ping_ms + " ms" : "-"}</span></div>
       <div class="topo-kv"><span>Anlık Hız</span><span class="mono"><span class="c-green">↓${d.down_kbps}</span> / <span class="c-cyan">↑${d.up_kbps}</span> Kbps</span></div>
       <div class="topo-kv"><span>Toplam Veri</span><span class="mono">${fmtB((d.rx_bytes || 0) + (d.tx_bytes || 0))}</span></div>
@@ -6188,6 +7435,7 @@ function renderTopoInspector(force = false) {
       <div style="font-size:11px;color:var(--muted);margin-bottom:5px">Açık Portlar</div>
       <div>${(d.ports && d.ports.length) ? d.ports.map(p => `<span class="port-badge">${p}</span>`).join("") : '<span style="color:var(--dim);font-size:11.5px">Tespit edilmedi</span>'}</div>
     </div>
+    ${renderDevProximityCard(d)}
     <div class="topo-actions-grid" id="topoActionBtns"></div>
   `;
 
@@ -6359,7 +7607,8 @@ function computeTopoGraph() {
   const gwIp = appData ? appData.gateway : "";
   const ownIp = appData ? appData.own_ip : "";
   const allNonGw = source.filter(d => d.ip !== gwIp);
-  const visibleDevs = allNonGw.filter(d => !onlyActive || d.active || d.control_mode !== "normal" || d.ip === ownIp);
+  const brandFlt = $("topoBrandFilter") ? $("topoBrandFilter").value : "all";
+  const visibleDevs = allNonGw.filter(d => (!onlyActive || d.active || d.control_mode !== "normal" || d.ip === ownIp) && matchesBrandFilter(d, brandFlt));
 
   $("topoStatsHint").textContent = `Haritada: ${visibleDevs.length} / ${allNonGw.length} cihaz`;
 
@@ -6369,7 +7618,33 @@ function computeTopoGraph() {
     if (!groupsMap.has(cat)) groupsMap.set(cat, []);
     groupsMap.get(cat).push(d);
   });
-  const groups = [...groupsMap.entries()].sort((a, b) => b[1].length - a[1].length);
+  const fixedOrder = [
+    "Yönetici (Bu PC)",
+    "Mobil Cihazlar",
+    "Bilgisayarlar",
+    "Sanal Hotspot / AP",
+    "Sahte Wi-Fi",
+    "Ağ & AP",
+    "Diğer / IoT"
+  ];
+  const groups = [...groupsMap.entries()].sort((a, b) => {
+    const ia = fixedOrder.indexOf(a[0]);
+    const ib = fixedOrder.indexOf(b[0]);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a[0].localeCompare(b[0]);
+  });
+  groups.forEach(([, arr]) => {
+    arr.sort((x, y) => {
+      const px = (x.ip || "").split(".").map(Number);
+      const py = (y.ip || "").split(".").map(Number);
+      for (let k = 0; k < 4; k++) {
+        if ((px[k] || 0) !== (py[k] || 0)) return (px[k] || 0) - (py[k] || 0);
+      }
+      return String(x.ip || "").localeCompare(String(y.ip || ""));
+    });
+  });
 
   if (topoState.focusedGroup && !groupsMap.has(topoState.focusedGroup)) {
     topoState.focusedGroup = null;
@@ -6913,6 +8188,11 @@ function renderTopologyFrame() {
 function drawTopology() {
   bindTopoEvents();
   if (!appData) return;
+  if (topoState.frozen && topoState.nodes.length > 0 && topoState.layout !== "matrix") {
+    renderTopologyFrame();
+    if (topoState.selectedIp) renderTopoInspector(false);
+    return;
+  }
 
   const res = computeTopoGraph();
   if (res && res.isMatrix) {
@@ -7087,8 +8367,141 @@ async function runSafeBrowse() {
 
 let _seenPingCounts = {};
 
+
+function syncTargetPingDevices() {
+  const sel = $("targetPingSelect");
+  if (!sel || !appData) return;
+  const prev = sel.value;
+  const opts = ['<option value="">Cihaz Seç veya IP Yaz...</option>'];
+  if (appData.gateway) {
+    opts.push(`<option value="${escHtml(appData.gateway)}" ${prev === appData.gateway ? "selected" : ""}>Modem (${escHtml(appData.gateway)})</option>`);
+  }
+  (appData.devices || []).forEach(d => {
+    if (d.ip && d.ip !== appData.own_ip && d.ip !== appData.gateway) {
+      opts.push(`<option value="${escHtml(d.ip)}" ${prev === d.ip ? "selected" : ""}>${escHtml(d.ip)} · ${escHtml(d.display_name)}</option>`);
+    }
+  });
+  sel.innerHTML = opts.join("");
+}
+
+function onTargetPingSelectChange() {
+  const sel = $("targetPingSelect");
+  const inp = $("targetPingIpInput");
+  if (sel && inp && sel.value) inp.value = sel.value;
+}
+
+async function runTargetPing() {
+  const inp = $("targetPingIpInput");
+  const cntSel = $("targetPingCountSelect");
+  const portInp = $("targetPingPortInput");
+  const box = $("targetPingResult");
+  const badge = $("targetPingBadge");
+  const btn = $("btnRunTargetPing");
+  const target = ((inp && inp.value) || (focusIp || "") || "").trim();
+  if (!target) {
+    showToast("Lütfen bir hedef IP veya adres girin", "err");
+    return;
+  }
+  const count = cntSel ? Number(cntSel.value || 4) : 4;
+  const tcp_port = portInp ? Number((portInp.value || "").trim() || 0) : 0;
+
+  if (btn) btn.disabled = true;
+  if (badge) { badge.textContent = "Ölçülüyor..."; badge.className = "tag tag-watch"; }
+  if (box) box.textContent = `⏳ ${target} hedefine ${count} paketlik ping gönderiliyor...`;
+
+  try {
+    const r = await fetch("/api/target_ping", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({target, count, timeout_ms: 900, tcp_port})
+    });
+    const res = await r.json();
+    if (!res.ok || !res.result) {
+      if (badge) { badge.textContent = "Hata"; badge.className = "tag tag-blk"; }
+      if (box) box.innerHTML = `<span class="c-red">⚠ ${escHtml(res.msg || "Ping ölçümü başarısız")}</span>`;
+      return;
+    }
+    const info = res.result;
+    const isReachable = Number(info.received || 0) > 0;
+    if (badge) {
+      badge.textContent = isReachable ? `Yanıt Var (%${100 - Number(info.loss_pct || 0)} Başarı)` : "Yanıt Yok";
+      badge.className = "tag " + (isReachable ? "tag-on" : "tag-blk");
+    }
+    const tcpHtml = info.tcp
+      ? ` · <b>TCP:${escHtml(info.tcp.port)}:</b> ${info.tcp.open ? `<span class="c-green">Açık (${escHtml(info.tcp.ms)} ms)</span>` : `<span class="c-red">Kapalı</span>`}`
+      : "";
+    if (box) {
+      box.innerHTML = `<div class="site-card" style="flex-wrap:wrap">
+        <div class="site-left">
+          <span class="feed-time">${escHtml(info.checked_at || "")}</span>
+          <span class="feed-ip">${escHtml(info.target || "")}</span>
+          <span class="mono"><b>${escHtml(info.received)}/${escHtml(info.sent)}</b> paket · Kayıp: <b class="${Number(info.loss_pct) > 0 ? 'c-red' : 'c-green'}">%${escHtml(info.loss_pct)}</b></span>
+          <span class="mono c-cyan">Min/Ort/Max: ${info.min_ms ?? "-"} / ${info.avg_ms ?? "-"} / ${info.max_ms ?? "-"} ms</span>
+          <span class="mono">Jitter: ${info.jitter_ms ?? "-"} ms</span>
+          <span class="mono">TTL: ${info.ttl ?? "-"}</span>
+          ${tcpHtml}
+        </div>
+      </div>`;
+    }
+  } catch (e) {
+    if (badge) { badge.textContent = "Hata"; badge.className = "tag tag-blk"; }
+    if (box) box.innerHTML = `<span class="c-red">Hata: ${escHtml(e.message)}</span>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+
+async function runEmergencyRestore() {
+  if (!confirm("Tüm aktif müdahaleleri (İzle/Yavaşlat/Engelle) kaldırıp gizlilik/IP rotasyon ayarlarını güvenli varsayılana döndürmek istiyor musunuz?")) {
+    return;
+  }
+  try {
+    const r = await fetch("/api/emergency_restore", {method: "POST"});
+    const res = await r.json();
+    showToast(res.msg || "Güvenli sıfırlama tamamlandı", res.ok ? "ok" : "err");
+    await update();
+  } catch (e) {
+    showToast("Sıfırlama hatası: " + e.message, "err");
+  }
+}
+
+function renderSecurityAndPrivilege() {
+  if (!appData) return;
+  const priv = appData.privilege || {};
+  const badge = $("privStatusBadge");
+  const hint = $("privStatusHint");
+  const box = $("securityAuditFeed");
+
+  if (badge) {
+    badge.textContent = priv.mode_label || "Standart";
+    badge.className = "tag " + (priv.elevated ? "tag-on" : "tag-rogue");
+  }
+  if (hint) {
+    hint.textContent = `Çalışma Yetkisi: ${priv.mode_label || "-"} · Scapy/Npcap: ${priv.scapy_ready ? "Hazır" : "Pasif"} · Yetkili işlemler ve sıfırlama kayıtları aşağıda tutulur.`;
+  }
+  if (box) {
+    const logs = appData.security_audit || [];
+    box.innerHTML = logs.length
+      ? logs.map(l => {
+          const isBad = l.status === "RED" || l.status === "HATA";
+          return `<div class="site-card">
+            <div class="site-left">
+              <span class="feed-time">${escHtml(l.time || "-")}</span>
+              <span class="tag ${isBad ? 'tag-blk' : 'tag-on'}">${escHtml(l.status || "OK")}</span>
+              <span class="port-badge">${escHtml(l.action || "-")}</span>
+              <span class="mono c-cyan">${escHtml(l.target || "-")}</span>
+              <span style="color:var(--muted)">${escHtml(l.detail || "")}</span>
+            </div>
+          </div>`;
+        }).join("")
+      : '<div style="color:var(--dim);font-size:12px;padding:10px">Henüz güvenlik denetim kaydı oluşmadı.</div>';
+  }
+}
+
 function renderIncomingPings() {
   if (!appData) return;
+  syncTargetPingDevices();
   const list = appData.incoming_pings || [];
   const badge = $("incomingPingBadge");
   const hint = $("incomingPingSummary");
@@ -7134,6 +8547,52 @@ function renderIncomingPings() {
           </div>`).join("")
       : '<div style="color:var(--dim);font-size:12px;padding:10px">IP adresinize ping gönderen cihaz algılandığında burada listelenir ve takip edilir.</div>';
   }
+}
+
+
+function renderIdsAlerts() {
+  if (!appData) return;
+  const active = Boolean(appData.ids_active);
+  const gw = appData.ids_gateway || {};
+  const alerts = appData.ids_alerts || [];
+  const badge = $("idsStatusBadge");
+  const hint = $("idsStatusSummary");
+  const box = $("idsAlertsFeed");
+
+  if (badge) {
+    badge.textContent = active ? (alerts.length ? `AKTİF · ${alerts.length} Alarm` : "IDS AKTİF") : "IDS PASİF";
+    badge.className = "tag " + (!active ? "tag-off" : alerts.length ? "tag-blk" : "tag-on");
+  }
+  if (hint) {
+    hint.textContent = active
+      ? `Sabitlenen Gateway: ${gw.ip || "-"} (${gw.mac || "MAC bekleniyor"}) · Evil Twin, ARP Spoof, Rogue DHCP ve DNS yönlendirme izleniyor`
+      : "NetGuardIDS pasif (netguard_ids.py veya Scapy/Npcap kontrol edin)";
+  }
+  if (box) {
+    box.innerHTML = alerts.length
+      ? alerts.map(a => {
+          const sev = (a.severity || "HIGH").toUpperCase();
+          const cls = sev === "CRITICAL" ? "tag-blk" : sev === "HIGH" ? "tag-rogue" : "tag-watch";
+          return `<div class="site-card">
+            <div class="site-left">
+              <span class="feed-time">${escHtml(a.timestamp || "-")}</span>
+              <span class="tag ${cls}">${escHtml(sev)}</span>
+              <span class="port-badge">${escHtml(a.type || "IDS")}</span>
+              <span>${escHtml(a.message || "")}</span>
+            </div>
+          </div>`;
+        }).join("")
+      : '<div style="color:var(--dim);font-size:12px;padding:12px">Henüz IDS güvenlik alarmı tetiklenmedi. Ağ temiz görünüyor.</div>';
+  }
+
+  const navB = $("navPingIdsBadge");
+  if (navB) {
+    const pingCnt = (appData.incoming_pings || []).length;
+    const totalCnt = pingCnt + alerts.length;
+    navB.textContent = totalCnt;
+    navB.className = "nav-badge" + (totalCnt > 0 ? " live" : "");
+  }
+  renderSecurityAndPrivilege();
 }
 
 
@@ -7207,6 +8666,65 @@ function renderNetworkDensity() {
   $("densConnCount").textContent = tr.connections;
 }
 
+
+function classifyDeviceKind(d) {
+  if (!d) return "other";
+  const t = String(d.device_type || "").toLowerCase();
+  const v = String(d.vendor || "").toLowerCase();
+  const h = String(d.hostname || "").toLowerCase();
+  const blob = `${t} ${v} ${h}`;
+  const ports = d.ports || [];
+
+  if (t.includes("modem") || t.includes("gateway") || t.includes("router") || t.includes("access point") || t.includes("ağ cihazı") || t.includes("ruijie") || /^rap\d/.test(h)) {
+    return "network";
+  }
+  if (t.includes("kamera") || t.includes("yazıcı") || t.includes("chromecast") || t.includes("tv") || t.includes("konsol") || t.includes("iot") || ports.includes(554) || ports.includes(9100)) {
+    return "iot";
+  }
+  if (t.includes("iphone") || t.includes("ipad") || t.includes("telefon") || t.includes("tablet") || t.includes("mobil") || /galaxy|redmi|poco|xiaomi|huawei|honor|oppo|vivo|oneplus|pixel/.test(blob)) {
+    return "phone";
+  }
+  if (t.includes("macbook") || t.includes("mbp") || t.includes("mba") || t.includes("laptop") || t.includes("notebook") || /macbook|thinkpad|ideapad|probook|elitebook|pavilion|latitude|inspiron|darwin|macos|mac-os/.test(blob) || ports.includes(548)) {
+    return "laptop";
+  }
+  if (t.includes("bilgisayar") || t.includes("pc") || /mac|imac|mac-mini|macmini|mac-studio|desktop-|win-|windows|intel|realtek|lenovo|dell|hp|asus|msi|acer/.test(blob) || ports.includes(445) || ports.includes(3389)) {
+    return "desktop";
+  }
+  return "other";
+}
+
+function renderDeviceTypeSummary() {
+  if (!appData) return;
+  const box = $("devTypeSummaryBox");
+  if (!box) return;
+
+  const devs = appData.devices || [];
+  const totalAll = devs.length;
+  const activeAll = devs.filter(d => d.active).length;
+
+  const buckets = {
+    laptop:  { label: "Laptop / MacBook", active: 0, total: 0, cls: "c-cyan" },
+    phone:   { label: "Telefon / Tablet", active: 0, total: 0, cls: "c-green" },
+    desktop: { label: "Masaüstü / PC",    active: 0, total: 0, cls: "c-indigo" },
+    network: { label: "Modem / Ağ / AP",  active: 0, total: 0, cls: "c-amber" },
+    iot:     { label: "TV / Kamera / IoT",active: 0, total: 0, cls: "c-violet" },
+    other:   { label: "Diğer / Bilinmiyor",active: 0, total: 0, cls: "c-dim" },
+  };
+
+  devs.forEach(d => {
+    const k = classifyDeviceKind(d);
+    const b = buckets[k] || buckets.other;
+    b.total += 1;
+    if (d.active) b.active += 1;
+  });
+
+  const parts = Object.values(buckets)
+    .filter(b => b.total > 0)
+    .map(b => `<span class="site-dev" style="background:#090e1a;border:1px solid var(--border)"><b class="${b.cls}">${b.active}</b>/${b.total} ${escHtml(b.label)}</span>`);
+
+  box.innerHTML = `<span class="mono" style="color:var(--muted);margin-right:4px">Aktif/Kayıtlı: <b class="c-green">${activeAll}</b>/${totalAll}</span>` + (parts.join("") || '<span style="color:var(--dim)">Cihaz yok</span>');
+}
+
 function renderOverviewWidgets() {
   if (!appData) return;
   const sorted = [...appData.devices]
@@ -7250,6 +8768,7 @@ function renderDevices() {
   const q = $("devSearch").value.trim().toLowerCase();
   const rows = appData.devices.filter(d => {
     if (currentFilter === "active" && !d.active) return false;
+    if (currentFilter === "passive" && d.active) return false;
     if (currentFilter === "controlled" && d.control_mode === "normal") return false;
     if (!q) return true;
     return [d.ip, d.mac, d.alias, d.vendor, d.device_type, d.hostname, d.current_app, (d.ports || []).join(" ")]
@@ -7299,6 +8818,7 @@ function renderDevices() {
                   : `<span class="tag tag-rogue" title="${escHtml(ks.reason || '')}">✕ Atılamadı · Trafik Var</span>`)
           : d.control_mode === "throttle" ? '<span class="tag tag-rogue">Hız Kısıtlı</span>'
           : d.control_mode === "watch" ? '<span class="tag tag-watch">İzlemede</span>'
+          : d.ping_closed_active ? '<span class="tag tag-rogue" title="ICMP ping yanıtı yok ama son ağ/paket hareketi algılandı">Aktif (Ping Kapalı)</span>'
           : d.active ? '<span class="tag tag-on">Aktif</span>'
           : '<span class="tag tag-off">Pasif</span>'}${d.control_mode === "block" && !ks.verified ? `<div style="font-size:10px;color:var(--amber);margin-top:2px">${escHtml(ks.reason || "")}</div>` : ""}
       </td>
@@ -7397,10 +8917,20 @@ function renderFocusPanel() {
   $("fcTot").textContent = fmtB((d.rx_bytes || 0) + (d.tx_bytes || 0));
   $("fcTotSub").textContent = `↓ ${fmtB(d.rx_bytes || 0)} · ↑ ${fmtB(d.tx_bytes || 0)}`;
   $("fcApp").textContent = d.current_app || "-";
-  $("fcPing").textContent = "Gecikme: " + (d.ping_ms != null ? d.ping_ms + " ms" : "Yanıt yok");
+  {
+    const rttS = computeDevRttStats(d);
+    const zLbl = getDevProximityZone(d);
+    const pStr = rttS.last != null ? `${rttS.last} ms (Jitter: ${rttS.jitter ?? 0} ms)` : "Yanıt yok";
+    $("fcPing").textContent = `Gecikme: ${pStr} · ${rttS.tier} · ${zLbl}`;
+  }
 
   const actBox = $("fcActions");
   actBox.replaceChildren();
+  const bScanNow = document.createElement("button");
+  bScanNow.className = "btn btn-ghost";
+  bScanNow.textContent = "🔍 Port & Sürüm Tara";
+  bScanNow.onclick = () => runDeepScan();
+  actBox.appendChild(bScanNow);
   if (d.ip !== appData.own_ip && d.ip !== appData.gateway) {
     const bW = document.createElement("button");
     bW.className = "btn btn-watch" + (d.control_mode === "watch" ? " active" : "");
@@ -7537,7 +9067,8 @@ function renderRoguePanel() {
           <td>
             <div class="btn-group">
               ${stBadge}
-              <button class="btn btn-watch" style="padding:4px 8px;font-size:11px" onclick="openDeviceFocus('${escHtml(d.ip)}','${escHtml(d.mac)}',true)">Odak</button>
+              <button class="btn btn-watch" style="padding:4px 8px;font-size:11px" onclick="openDeviceFocus('${escHtml(d.ip)}','${escHtml(d.mac)}',true)">İzle/Odak</button>
+              <button class="btn btn-amber" style="padding:4px 8px;font-size:11px" onclick="setDeviceMode('${escHtml(d.ip)}','${escHtml(d.mac)}','${d.control_mode === 'throttle' ? 'normal' : 'throttle'}')">${d.control_mode === 'throttle' ? 'Normal' : 'Yavaşlat'}</button>
               <button class="btn btn-block" style="padding:4px 8px;font-size:11px" onclick="setDeviceMode('${escHtml(d.ip)}','${escHtml(d.mac)}','${d.control_mode === 'block' ? 'normal' : 'block'}')">${d.control_mode === 'block' ? 'Geri Al' : 'At'}</button>
             </div>
           </td>
@@ -7759,7 +9290,7 @@ function renderAuditTab() {
       <td>
         <div style="font-weight:600">${escHtml(r.display_name)}</div>
         <div style="font-size:11px;color:var(--cyan)">${escHtml(r.device_type)} · ${escHtml(r.vendor)}</div>
-        <div style="font-size:10.5px;color:var(--muted)">Host: <span class="mono">${escHtml(r.hostname)}</span> · Seri: <span class="mono c-cyan">${escHtml(r.serial_number || "-")}</span> · Ping: <span class="mono">${escHtml(r.ping_ms)} ms</span></div>
+        <div style="font-size:10.5px;color:var(--muted)">Host: <span class="mono">${escHtml(r.hostname)}</span> · Seri: <span class="mono c-cyan">${escHtml(r.serial_number || "-")}</span> · Anakart: <span class="mono c-amber">${escHtml(r.motherboard || "-")}</span> · Ping: <span class="mono">${escHtml(r.ping_ms)} ms</span></div>
       </td>
       <td>
         ${stTag}
@@ -7794,11 +9325,12 @@ async function toggleStealthMode() {
   const cur = Boolean(appData && appData.stealth && appData.stealth.enabled);
   const nextEnable = !cur;
   const spoofMac = Boolean($("stealthMacCheck") && $("stealthMacCheck").checked);
+  const ipRotate = Boolean($("stealthIpRotCheck") && $("stealthIpRotCheck").checked);
   try {
     const r = await fetch("/api/stealth", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({enable: nextEnable, spoof_mac: spoofMac})
+      body: JSON.stringify({enable: nextEnable, spoof_mac: spoofMac, ip_rotate: ipRotate, ip_rotate_interval: 45})
     });
     const res = await r.json();
     showToast(res.msg || (nextEnable ? "Gizlenme aktif" : "Gizlenme kapatıldı"), res.ok ? "ok" : "err");
@@ -7828,7 +9360,10 @@ async function update() {
       bSt.textContent = isStealth ? "🛡 Gizli Mod Aktif (Kapat)" : "🕶 Ağda Gizlen";
       bSt.title = stInfo.last_msg || "Ağda ping ve keşiflere karşı gizlen";
     }
-    $("metaLine").textContent = `Son güncelleme: ${appData.time} · Hedef: ${appData.target} · ${appData.scanning ? "Ağ taranıyor..." : "Son tarama: " + (appData.last_scan || "-")}`;
+    const upTxt = appData.uptime_str || "00:00:00";
+    if ($("sbUptime")) $("sbUptime").textContent = upTxt;
+    _setScanBtnBusy(Boolean(appData.scanning));
+    $("metaLine").textContent = `Çalışma süresi: ${upTxt} · Son güncelleme: ${appData.time} · Hedef: ${appData.target} · ${appData.scanning ? "Ağ taranıyor..." : "Son tarama: " + (appData.last_scan || "-")}`;
 
     $("sbIface").textContent = appData.iface;
     $("sbNet").textContent = appData.network;
@@ -7891,11 +9426,13 @@ async function update() {
     $("kpiTotSub").textContent = `↑ ${fmtB(t.total_up)} · Açık bağlantı: ${t.connections ?? 0}`;
 
     syncTermTargets();
+    renderDeviceTypeSummary();
     renderOverviewWidgets();
     renderOutageAndAutomation();
     renderSpeedtestBadge();
     renderTorBadge();
     renderIncomingPings();
+    renderIdsAlerts();
     renderNetworkDensity();
     renderDevices();
     renderRoguePanel();
@@ -8019,7 +9556,7 @@ def devices_table(devices, insp):
 
 
 def render(traffic, gw_stats, net_stats, sc, insp, args, web_url):
-    L = [f"{B}{C}NETGUARD SOC v5.0{R}  {GR}{datetime.now():%H:%M:%S} | "
+    L = [f"{B}{C}NETGUARD SOC v5.0{R}  {GR}{datetime.now():%H:%M:%S} | süre: {format_uptime()} | "
          f"arayüz: {traffic.iface} | ağ: {sc.net} | bu PC: {sc.own_ip}{R}", ""]
     L.append(f"{B}TRAFİK{R}")
     L.append(f"  {G}↓ {traffic.cur_d:8.3f} Mbps{R} (zirve {traffic.peak_d:.2f}) "
@@ -8046,7 +9583,40 @@ def render(traffic, gw_stats, net_stats, sc, insp, args, web_url):
 
 
 # ---------------------------------------------------------------- ana akış
+def _init_modular_engines():
+    try:
+        from netguard_discovery import DiscoveryEngine
+        from netguard_inspector import bind_inspector_runtime
+        bind_inspector_runtime({
+            "CTX": CTX,
+            "EVENTS": EVENTS,
+            "DNS_LOGS": DNS_LOGS,
+            "STEALTH_STATE": STEALTH_STATE,
+            "DEV_HIST_LEN": DEV_HIST_LEN,
+            "IS_WIN": IS_WIN,
+            "HAS_SCAPY": HAS_SCAPY,
+            "add_event": add_event,
+            "run": run,
+            "set_ip_forwarding": set_ip_forwarding,
+            "set_fw_block": set_fw_block,
+            "read_arp": read_arp,
+            "vendor_of": vendor_of,
+            "hostname_of": hostname_of,
+            "get_http_title": get_http_title,
+            "open_ports": open_ports,
+            "guess_type": guess_type,
+            "parse_clean_site": parse_clean_site,
+            "evaluate_automation_rules": evaluate_automation_rules,
+            "get_virtual_wlan_nets": get_virtual_wlan_nets,
+        })
+        CTX["discovery"] = DiscoveryEngine(sys.modules[__name__])
+        add_event("bilgi", "Modüler motorlar bağlandı (tek dosya modunda dahili motor aktif)")
+    except Exception:
+        add_event("bilgi", "Tek dosya modu aktif (dahili keşif ve denetim motorları kullanılıyor)")
+
+
 def main():
+    _init_modular_engines()
     ap = argparse.ArgumentParser(description="NetGuard SOC v5.0 - Sahte Wi-Fi, DPI ve Ağ Kontrol Merkezi")
     ap.add_argument("--iface", help="Arayüz adı (örn. Wi-Fi). Boşsa otomatik")
     ap.add_argument("--gateway", help="Modem IP (boşsa otomatik)")
@@ -8098,7 +9668,16 @@ def main():
     gw_stats = PingStats("Modem")
     net_stats = PingStats("İnternet")
     history = deque(maxlen=HIST_LEN)
-    inspector = DeviceInspector(iface, gateway, own_ip, own_mac)
+    ids_engine = None
+    if HAS_SCAPY and HAS_IDS and NetGuardIDS is not None:
+        try:
+            ids_engine = NetGuardIDS(alert_callback=on_ids_alert)
+            ids_engine.start_wifi_monitor(interval_sec=15)
+        except Exception as e:
+            add_event("uyarı", f"NetGuardIDS başlatılamadı: {e}")
+            ids_engine = None
+
+    inspector = DeviceInspector(iface, gateway, own_ip, own_mac, ids_engine=ids_engine)
     fake_wifi = FakeWifiManager()
     fake_wifi.get_status()
 
@@ -8114,6 +9693,7 @@ def main():
         "history": history,
         "inspector": inspector,
         "fake_wifi": fake_wifi,
+        "ids_engine": ids_engine,
     })
 
     web_url = None
@@ -8126,10 +9706,11 @@ def main():
 
     def scan_loop():
         while not stop.is_set():
-            try:
-                sc.scan()
-            except Exception:
-                pass
+            if not STEALTH_STATE.get("enabled"):
+                try:
+                    sc.scan()
+                except Exception as e_sl:
+                    add_event("uyarı", f"Tarama döngüsü hatası: {e_sl}")
             stop.wait(args.scan_interval)
 
     threads = [threading.Thread(target=scan_loop, daemon=True),
@@ -8161,6 +9742,8 @@ def main():
     except KeyboardInterrupt:
         stop.set()
         inspector.stop_event.set()
+        if ids_engine:
+            ids_engine.stop_wifi_monitor()
         print("\nAktif izleme, DNS engelleri ve ARP kuralları temizleniyor...")
         inspector.release_all()
         if STEALTH_STATE.get("enabled"):
