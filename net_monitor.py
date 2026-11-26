@@ -2881,7 +2881,15 @@ class Scanner:
         with self._passive_lock:
             c = self.cache.get(ip)
             if not c:
-                return
+                mac_found = ""
+                for d in self.devices:
+                    if d.get("ip") == ip and d.get("mac") and d.get("mac") != "-":
+                        mac_found = d["mac"]
+                        break
+                v = vendor_of(mac_found) if mac_found else "Bilinmiyor"
+                dtype = guess_type(ip, mac_found, v, hostname or "", [], "", self.gateway, self.own_ip)
+                c = {"mac": mac_found, "vendor": v, "hostname": "", "ports": [], "title": "", "type": dtype}
+                self.cache[ip] = c
             changed = False
             if hostname and not c.get("hostname"):
                 c["hostname"] = hostname
@@ -2897,13 +2905,31 @@ class Scanner:
                 c["type"] = bm
                 changed = True
             if changed:
+                matched_d = False
                 for d in self.devices:
                     if d.get("ip") == ip:
                         if c.get("hostname"):
                             d["hostname"] = c["hostname"]
                         if c.get("type"):
                             d["device_type"] = c["type"]
+                        matched_d = True
                         break
+                if not matched_d and c.get("mac") and c.get("mac") != "-":
+                    aliases = load_aliases()
+                    mac_u = c["mac"].upper().replace(":", "-")
+                    self.devices.append({
+                        "ip": ip,
+                        "mac": mac_u,
+                        "alias": aliases.get(mac_u, ""),
+                        "vendor": c.get("vendor") or "Bilinmiyor",
+                        "hostname": c.get("hostname") or "",
+                        "device_type": c.get("type") or "Bilinmiyor",
+                        "ports": c.get("ports") or [],
+                        "ping_ms": None,
+                        "active": True,
+                        "is_rogue_client": bool(ip.startswith("192.168.137.") and not ip.endswith(".1")),
+                        "last_seen": datetime.now().isoformat(timespec="seconds"),
+                    })
 
     def mark_packet_seen(self, ip: str):
         if ip:
@@ -2969,6 +2995,18 @@ class Scanner:
                         networks.append(hs_net)
                 except ValueError:
                     pass
+
+            if HAS_SCAPY and not STEALTH_STATE.get("enabled"):
+                for n in networks:
+                    if n.num_addresses <= 256:
+                        try:
+                            hosts_list = [str(h) for h in n.hosts()]
+                            if hosts_list:
+                                arp_req = Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=hosts_list)
+                                sendp(arp_req, iface=self.iface, inter=0.001, verbose=False)
+                        except Exception:
+                            pass
+                time.sleep(0.35)
 
             arp = {}
             for n in networks:
@@ -3871,10 +3909,20 @@ def _build_session_audit_rows():
     fw = CTX.get("fake_wifi")
     sc = CTX.get("scanner")
 
-    # Mevcut cihazları da SESSION_DEVICES ile senkronize et
+    # Mevcut cihazları da SESSION_DEVICES ile senkronize et ve anlık aktif durumu güncelle
+    live_by_mac = {}
+    live_by_ip = {}
+    for d in (sc.devices if sc else []):
+        m_u = (d.get("mac") or "").upper().replace(":", "-")
+        i_s = (d.get("ip") or "").strip()
+        if m_u and m_u != "-":
+            live_by_mac[m_u] = d
+        if i_s:
+            live_by_ip[i_s] = d
+
     with SESSION_LOCK:
         for d in (sc.devices if sc else []):
-            mac = (d.get("mac") or "").upper()
+            mac = (d.get("mac") or "").upper().replace(":", "-")
             ip = d.get("ip") or ""
             key = mac if mac and mac != "-" else ip
             if key not in SESSION_DEVICES:
@@ -3885,6 +3933,25 @@ def _build_session_audit_rows():
                     "versions_str": "",
                     "audit_scanned_at": None,
                 }
+        for key, rec in SESSION_DEVICES.items():
+            if not isinstance(rec, dict):
+                continue
+            r_mac = (rec.get("mac") or "").upper().replace(":", "-")
+            r_ip = (rec.get("ip") or "").strip()
+            live_d = live_by_mac.get(r_mac) or live_by_ip.get(r_ip)
+            recent_rx_tx = bool(
+                insp and r_ip and r_ip in insp.dev_stats
+                and (insp.dev_stats[r_ip].get("down_kbps", 0.0) > 0 or insp.dev_stats[r_ip].get("up_kbps", 0.0) > 0)
+            )
+            recent_pkt = bool(sc and r_ip and sc.has_recent_packet(r_ip, window_sec=15.0))
+            if live_d is not None:
+                rec["active"] = bool(live_d.get("active")) or recent_rx_tx or recent_pkt
+                if live_d.get("ping_ms") is not None:
+                    rec["ping_ms"] = live_d.get("ping_ms")
+                if live_d.get("last_seen"):
+                    rec["last_seen"] = live_d.get("last_seen")
+            else:
+                rec["active"] = bool(recent_rx_tx or recent_pkt)
         snapshot = [dict(v) for v in SESSION_DEVICES.values()]
 
     audit_map = {r.get("ip"): r for r in (FULL_AUDIT_STATE.get("results") or []) if r.get("ip")}
@@ -9682,7 +9749,11 @@ def main():
     fake_wifi.get_status()
 
     with SESSION_LOCK:
-        SESSION_DEVICES.update(load_session_devices())
+        persisted_sess = load_session_devices()
+        for _k, _rec in persisted_sess.items():
+            if isinstance(_rec, dict):
+                _rec["active"] = False
+        SESSION_DEVICES.update(persisted_sess)
 
     CTX.update({
         "traffic": traffic,
