@@ -118,8 +118,8 @@ NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) a�
 **1. Repoyu klonlayın:**
 
 ```bash
-git clone https://github.com/KULLANICI_ADIN/REPO_ADIN.git
-cd REPO_ADIN
+git clone https://github.com/pektasf/DedektifX.git
+cd DedektifX
 ```
 
 **2. Bağımlılıkları kurun:**
@@ -251,13 +251,19 @@ python net_monitor.py --no-web
 | `traffic_log.csv` | Trafik ölçümleri |
 | `events.log` | Olay günlükleri |
 
-Kişisel ve ağ verilerinin repoya sızmaması için `logs/` klasörünü **`.gitignore`** ile hariç tutun:
+Kişisel ve ağ verilerinin repoya sızmaması için `logs/`, kök dizindeki `devices.json` / `events.log` dosyaları ve dışa aktarılan raporlar `.gitignore` ile hariç tutulur. Yalnızca sentetik örnek veri paylaşın; gerçek IP, MAC, hostname, trafik kaydı veya kullanıcı bilgisi eklemeyin.
 
 ```gitignore
-# NetGuard SOC log ve veri dosyaları
 logs/
+devices.json
+events.log
+*.log
+*.py[cod]
 __pycache__/
-*.pyc
+*.pcap
+*.pcapng
+*.csv
+*.xlsx
 ```
 
 ---
@@ -267,3 +273,6 @@ __pycache__/
 Bu araç; **ağ yönetimi, eğitim, laboratuvar denemeleri** ve **kendi sorumluluğunuzdaki ağ/cihazlarda** güvenlik değerlendirmesi ve yama takibi amacıyla tasarlanmıştır.
 
 **İzinsiz veya yetkiniz dışında bulunan ağlarda ve cihazlarda kullanılmamalıdır.** Aracın yasa dışı kullanımından doğacak tüm sorumluluk kullanıcıya aittir.
+
+
+> **Git geçmişi notu:** Bir dosya daha önce commit edildiyse `.gitignore` eklemek geçmişteki kopyalarını kaldırmaz. Gerçek ağ verisi yanlışlıkla yayımlandıysa Git geçmişi ayrıca temizlenmeli ve gerekiyorsa ilgili ağ kimlik bilgileri/anahtarları yenilenmelidir.
