@@ -276,3 +276,7 @@ Bu araç; **ağ yönetimi, eğitim, laboratuvar denemeleri** ve **kendi sorumlul
 
 
 > **Git geçmişi notu:** Bir dosya daha önce commit edildiyse `.gitignore` eklemek geçmişteki kopyalarını kaldırmaz. Gerçek ağ verisi yanlışlıkla yayımlandıysa Git geçmişi ayrıca temizlenmeli ve gerekiyorsa ilgili ağ kimlik bilgileri/anahtarları yenilenmelidir.
+
+## Web paneli güvenlik sınırı
+
+Web paneli varsayılan olarak yalnızca `127.0.0.1` üzerinde çalışır. Güvenlik nedeniyle `--host 0.0.0.0`, LAN IP'si veya genel ağ arayüzünde dinleme desteklenmez. GET istekleri loopback Host başlığıyla sınırlandırılır; POST API istekleri ayrıca aynı-origin `Origin` başlığı gerektirir. Bu korumalar uzaktan erişim veya kimlik doğrulama çözümünün yerine geçmez. Paneli ters proxy ile internete açmayın.
