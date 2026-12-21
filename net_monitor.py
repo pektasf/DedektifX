@@ -5648,6 +5648,32 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       </div>
       <div id="safeBrowseResult" style="font-size:12px;color:var(--muted)">Bir adres girip <b>Güvenli İncele</b> butonuna basarak HTTPS, güvenlik başlıkları ve temiz metin özetini kontrol edebilirsiniz.</div>
     </div>
+  <!-- Global threat telemetry: provider-hosted real-time visualization. -->
+  <section class="panel" aria-label="Dünya siber tehdit haritası" id="dxWorldThreatPanel" style="margin-top:20px">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">🌍 Dünya Siber Tehdit Haritası</h2>
+        <div class="panel-hint">Kaspersky Cyberthreat Live Map · sağlayıcı kaynaklı küresel telemetri</div>
+      </div>
+      <a class="btn btn-ghost" href="https://cybermap.kaspersky.com/en/" target="_blank" rel="noopener noreferrer">Kaynağında aç ↗</a>
+    </div>
+    <div style="padding:0 14px 14px">
+      <p style="font-size:12px;color:var(--muted);margin:0 0 10px">
+        Bu harita Kaspersky tarafından gözlemlenen tehditleri görselleştirir; dünyadaki tüm saldırıları veya bu bilgisayara yönelik saldırıları göstermez. Verinin kapsamı, güncellenme sıklığı ve erişilebilirliği sağlayıcıya bağlıdır.
+      </p>
+      <iframe
+        title="Kaspersky gerçek zamanlı küresel siber tehdit haritası"
+        src="https://cybermap.kaspersky.com/en/widget/dynamic/dark"
+        loading="lazy"
+        referrerpolicy="no-referrer"
+        sandbox="allow-scripts allow-same-origin allow-popups"
+        style="display:block;width:100%;height:470px;min-height:320px;border:1px solid var(--border);border-radius:12px;background:#06080f"
+      ></iframe>
+      <p style="font-size:11px;color:var(--dim);margin:9px 0 0">
+        Üçüncü taraf harita internet bağlantısı gerektirir. Ağ verileriniz Kaspersky'ye DEDEKTİF X tarafından gönderilmez; haritayı yükleyen tarayıcı ise doğrudan sağlayıcıyla bağlantı kurar. Görünmezse yukarıdaki kaynak bağlantısını kullanın.
+      </p>
+    </div>
+  </section>
   </section>
 
   <!-- TAB 2: CİHAZLAR & KONTROL -->
