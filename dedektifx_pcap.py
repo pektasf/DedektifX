@@ -85,3 +85,17 @@ def summarize_pcap(path):
                       for (s, d, pr), n in flows.most_common(20)],
         "payload_recorded": False, "limited_to": MAX_PACKETS,
     }
+
+
+def configured_status():
+    """Analyze an operator-configured local PCAP, never an arbitrary HTTP path."""
+    import os
+    path = os.environ.get("DEDEKTIFX_PCAP_PATH", "").strip()
+    if not path:
+        return {"ok": True, "configured": False, "source": "offline-pcap", "summary": None}
+    try:
+        summary = summarize_pcap(path)
+        return {"ok": True, "configured": True, "source": "offline-pcap", "summary": summary}
+    except (OSError, ValueError, struct.error) as exc:
+        return {"ok": False, "configured": True, "source": "offline-pcap",
+                "summary": None, "error": type(exc).__name__}
