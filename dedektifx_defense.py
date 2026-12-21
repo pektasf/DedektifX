@@ -42,8 +42,6 @@ def admin_ready():
 
 
 def run_ps(script, *, runner=subprocess.run):
-    if os.name != "nt":
-        raise OSError("Windows Defender Firewall is required")
     return runner(["powershell.exe", "-NoProfile", "-NonInteractive",
                    "-Command", script],
                   capture_output=True, text=True, encoding="utf-8",
