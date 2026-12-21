@@ -4728,6 +4728,9 @@ from dedektifx_zap import configured_status as zap_report_status
 from dedektifx_hotspot_monitor import hotspot_status as dx_hotspot_status
 
 
+from dedektifx_http_security import is_loopback_bind, request_denial
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4744,6 +4747,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        denial = request_denial("GET", self.headers, client_ip=self.client_address[0])
+        if denial:
+            self._send(denial[0], json.dumps({"ok": False, "error": denial[1]}).encode("utf-8"),
+                       "application/json; charset=utf-8")
+            return
         path = self.path.split("?")[0]
         try:
             if path == "/":
@@ -4806,6 +4814,12 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_POST(self):
+        denial = request_denial("POST", self.headers, client_ip=self.client_address[0])
+        if denial:
+            self.close_connection = True
+            self._send(denial[0], json.dumps({"ok": False, "error": denial[1]}).encode("utf-8"),
+                       "application/json; charset=utf-8")
+            return
         path = self.path.split("?")[0]
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -4979,6 +4993,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def start_web(host, port):
+    if not is_loopback_bind(host):
+        raise ValueError("Unsafe bind address: DEDEKTIF X currently requires local-only web access")
     server = ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
