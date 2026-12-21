@@ -3,6 +3,7 @@
 All database writes are local. Alerts come only from a configured EVE file and
 are not executed as commands or embedded as raw HTML.
 """
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -78,7 +79,7 @@ def configured_archive():
         return {"ok": True, "configured": False, "alerts": [], "persisted": False}
     try:
         incoming = read_eve_alerts(log_path, limit=500)
-        with open_store(db_path) as connection:
+        with closing(open_store(db_path)) as connection:
             imported = import_alerts(connection, incoming)
             recent = recent_alerts(connection, 100)
         return {"ok": True, "configured": True, "persisted": True,
