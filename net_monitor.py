@@ -4716,6 +4716,10 @@ except ImportError:
         return {"ok": False, "configured": False, "source": "suricata", "alerts": []}
 
 
+# Read-only security research tool registry (never executes external tooling).
+from dedektifx_tools import catalog as security_tool_catalog
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4741,6 +4745,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(api_data(), ensure_ascii=False)
                 self._send(200, body.encode("utf-8"),
                            "application/json; charset=utf-8")
+            elif path == "/api/security_tools":
+                body = json.dumps(security_tool_catalog(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
             elif path == "/api/ids_external":
                 body = json.dumps(external_ids_status(), ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
@@ -5674,6 +5681,37 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       </p>
     </div>
   </section>
+  <!-- Curated security tool references; read-only, no command execution. -->
+  <section class="panel" id="dxToolRegistry" style="margin-top:18px" aria-label="Güvenlik araştırma araçları">
+    <div class="panel-head"><div>
+      <h2 class="panel-title">🧰 Güvenlik Test Araçları</h2>
+      <div class="panel-hint">Kaynaklar, entegrasyon durumları ve test kapsamları · salt okunur katalog</div>
+    </div><span class="tag tag-watch">Komut çalıştırmaz</span></div>
+    <div class="feed" id="dxToolRegistryFeed" style="padding:12px">
+      <span style="color:var(--muted)">Araç kataloğu yükleniyor...</span>
+    </div>
+  </section>
+  <script>
+  (async function () {
+    const box = document.getElementById('dxToolRegistryFeed');
+    if (!box) return;
+    const escapeText = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    try {
+      const res = await fetch('/api/security_tools', {cache:'no-store'});
+      if (!res.ok) throw new Error('catalogue request failed');
+      const data = await res.json();
+      box.innerHTML = (data.tools || []).map(t =>
+        '<div class="feed-item" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+        '<a href="' + escapeText(t.url) + '" target="_blank" rel="noopener noreferrer" style="font-weight:700;color:var(--cyan)">' +
+        escapeText(t.name) + '</a>' +
+        '<span class="tag tag-off">' + escapeText(t.mode) + '</span>' +
+        '<span class="site-dev">' + escapeText(t.description) + '</span></div>'
+      ).join('');
+    } catch(e) {
+      box.textContent = 'Araç kataloğu okunamadı. Ağ analiz panelleri etkilenmez.';
+    }
+  })();
+  </script>
   </section>
 
   <!-- TAB 2: CİHAZLAR & KONTROL -->
