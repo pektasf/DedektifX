@@ -4731,6 +4731,9 @@ from dedektifx_hotspot_monitor import hotspot_status as dx_hotspot_status
 from dedektifx_http_security import is_loopback_bind, request_denial
 
 
+from dedektifx_pcap import configured_status as pcap_summary_status
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4769,6 +4772,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, body, "application/json; charset=utf-8")
             elif path == "/api/security_tools":
                 body = json.dumps(security_tool_catalog(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            elif path == "/api/pcap_summary":
+                body = json.dumps(pcap_summary_status(), ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
             elif path == "/api/ids_external":
                 body = json.dumps(external_ids_status(), ensure_ascii=False).encode("utf-8")
@@ -5817,6 +5823,45 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     }
     refreshHotspotTraffic();
     setInterval(refreshHotspotTraffic, 3000);
+  })();
+  </script>
+  <!-- Offline packet evidence summary; no live interception. -->
+  <section class="panel" id="dxPcapSummary" style="margin-top:18px">
+    <div class="panel-head"><div>
+      <h2 class="panel-title">📁 PCAP İnceleme</h2>
+      <div class="panel-hint">Yerel dosyadan gerçek paket protokol ve uç nokta istatistikleri</div>
+    </div><span class="panel-hint" id="dxPcapStatus">Kontrol ediliyor</span></div>
+    <div id="dxPcapValues" style="padding:12px 16px;color:var(--muted)">Kayıt özeti yükleniyor...</div>
+  </section>
+  <script>
+  (async function () {
+    const status = document.getElementById('dxPcapStatus');
+    const output = document.getElementById('dxPcapValues');
+    if (!status || !output) return;
+    try {
+      const r = await fetch('/api/pcap_summary', {cache:'no-store'});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const x = await r.json();
+      if (!x.configured) {
+        status.textContent = 'Dosya seçilmedi';
+        output.textContent = 'DEDEKTIFX_PCAP_PATH ortam değişkeniyle analiz edilecek PCAP dosyasını belirleyin.';
+        return;
+      }
+      if (!x.ok) {
+        status.textContent = 'Okuma başarısız';
+        output.textContent = 'PCAP dosyası açılamadı veya desteklenmeyen format: ' + String(x.error || 'bilinmiyor');
+        return;
+      }
+      status.textContent = 'Özet hazır';
+      const p = x.summary;
+      const protocols = Object.entries(p.protocol_counts || {}).map(([name,n]) => name + ': ' + n).join(' · ');
+      output.textContent = 'Paket: ' + p.packets + ' · Protokoller: ' + protocols +
+        ' · Eksik kayıt: ' + p.incomplete_records +
+        ' · Paket içerikleri saklanmıyor.';
+    } catch (e) {
+      status.textContent = 'API erişilemiyor';
+      output.textContent = 'PCAP inceleme API bağlantısı kurulamadı.';
+    }
   })();
   </script>
   </section>
