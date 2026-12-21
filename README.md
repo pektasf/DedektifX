@@ -15,6 +15,8 @@
 
 NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) ağınızdaki cihazları izlemek, bant genişliği ve gecikme metriklerini takip etmek, ziyaret edilen web sitelerini sadeleştirerek analiz etmek, port/servis/sürüm/banner ve **seri numarası** tespiti yapmak, bilinen CVE açıklarını **NIST NVD** üzerinden sorgulamak, oturum boyu ağa giren/çıkan tüm cihazları tek butonla tarayıp **Excel (`.xlsx`)** olarak aktarmak, kendi makinenizi ağda gizlemek, hibrit yöntemlerle (ARP zehirleme + TCP RST + 802.11 deauth) cihazları ağdan atmak ve laboratuvar ortamında erişim kontrolü uygulamak için geliştirilmiş bir Python izleme ve kontrol merkezidir. Hem **terminal arayüzü (CLI)** hem de tek dosyalı, bağımsız (framework'süz) **canlı web paneli** sunar.
 
+> **Güncel geliştirme sürümü:** DEDEKTİF X kontrol merkezinin sol menüsünde **Kullanım Kılavuzu** bölümü bulunur. Çevrimdışı yönergeler için [Türkçe Kullanım Kılavuzu](docs/KULLANIM_KILAVUZU.md); güvenlik/PCAP geliştirmeleri için [Sprint 1](docs/SPRINT1_SECURITY_PCAP.md); ürün teslim hedefleri için [Geliştirme Planı](docs/PRODUCT_COMPLETION_PLAN.md) belgelerine bakın. Bu değişiklikler geliştirme dalındadır ve fiziksel Windows ağ testleri tamamlanmamıştır.
+
 ## 📑 İçindekiler
 
 - [Ne İşe Yarar?](#-ne-işe-yarar)
