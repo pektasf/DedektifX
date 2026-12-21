@@ -34,6 +34,19 @@ class DashboardContractTests(unittest.TestCase):
         self.assertIn('loading="lazy"', DASHBOARD)
         self.assertIn("dünyadaki tüm saldırıları", DASHBOARD)
 
+    def test_usage_guide_navigation_and_sections(self):
+        self.assertIn('data-tab="guide"', DASHBOARD)
+        self.assertIn('id="tab-guide"', DASHBOARD)
+        for label in ("Kullanım Kılavuzu", "Kurulum ve ilk açılış",
+                      "Wi-Fi ve hotspot", "Sorun giderme"):
+            self.assertIn(label, DASHBOARD)
+        self.assertIn('switchTab(tab)', DASHBOARD)
+
+    def test_local_pcap_and_hotspot_features_preserved(self):
+        self.assertIn('id="dxPcapSummary"', DASHBOARD)
+        self.assertIn('id="dxHotspotTraffic"', DASHBOARD)
+        self.assertIn('path == "/api/pcap_summary"', SOURCE)
+
     def test_external_ids_route_and_dashboard_feed(self):
         self.assertIn('path == "/api/ids_external"', SOURCE)
         self.assertIn('Harici IDS · Suricata', DASHBOARD)
