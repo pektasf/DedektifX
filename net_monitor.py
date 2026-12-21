@@ -4720,6 +4720,10 @@ except ImportError:
 from dedektifx_tools import catalog as security_tool_catalog
 
 
+# Read-only import of findings from the user's own authorized ZAP report.
+from dedektifx_zap import configured_status as zap_report_status
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4745,6 +4749,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(api_data(), ensure_ascii=False)
                 self._send(200, body.encode("utf-8"),
                            "application/json; charset=utf-8")
+            elif path == "/api/zap_findings":
+                body = json.dumps(zap_report_status(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
             elif path == "/api/security_tools":
                 body = json.dumps(security_tool_catalog(), ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
@@ -5709,6 +5716,38 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       ).join('');
     } catch(e) {
       box.textContent = 'Araç kataloğu okunamadı. Ağ analiz panelleri etkilenmez.';
+    }
+  })();
+  </script>
+  <!-- Web security assessment findings imported from a locally approved ZAP report. -->
+  <section class="panel" id="dxWebAssessment" style="margin-top:18px">
+    <div class="panel-head">
+      <h2 class="panel-title">🛡️ Web Güvenlik Denetimi · ZAP</h2>
+      <span class="panel-hint" id="dxZapStatus">Rapor kaynağı kontrol ediliyor</span>
+    </div>
+    <div class="feed" id="dxZapFindings" style="padding:12px"></div>
+  </section>
+  <script>
+  (async function () {
+    const box = document.getElementById('dxZapFindings');
+    const badge = document.getElementById('dxZapStatus');
+    if (!box || !badge) return;
+    const esc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g,
+      (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    try {
+      const r = await fetch('/api/zap_findings', {cache:'no-store'});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const result = await r.json();
+      badge.textContent = !result.configured ? 'Yapılandırılmadı' :
+        (result.ok ? String(result.findings.length) + ' bulgu' : 'Rapor okunamadı');
+      box.innerHTML = (result.findings || []).slice(0, 30).map(f =>
+        '<div class="feed-item"><span class="tag tag-watch">Risk: ' + esc(f.risk) +
+        '</span><b>' + esc(f.name) + '</b><span class="site-dev">' + esc(f.site) +
+        '</span></div>'
+      ).join('') || '<div class="empty-state">İçe aktarılmış ZAP güvenlik bulgusu yok.</div>';
+    } catch (_) {
+      badge.textContent = 'Veri alınamadı';
+      box.textContent = 'Web denetimi raporu yüklenemedi.';
     }
   })();
   </script>
