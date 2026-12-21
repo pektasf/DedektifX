@@ -4710,7 +4710,7 @@ def set_stealth_mode(enable: bool, spoof_mac: bool = False):
 
 # Optional read-only Suricata IDS feed. The main app works without the adapter.
 try:
-    from dedektifx_suricata import configured_status as external_ids_status
+    from dedektifx_event_store import configured_archive as external_ids_status
 except ImportError:
     def external_ids_status():
         return {"ok": False, "configured": False, "source": "suricata", "alerts": []}
