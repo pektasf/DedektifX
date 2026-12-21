@@ -1,5 +1,6 @@
 """SQLite event archiving tests with genuine JSONL files, no network activity."""
 import json
+from contextlib import closing
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,11 +16,11 @@ class EventArchiveTests(unittest.TestCase):
                 "signature": "Controlled test alert", "severity": 2}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "archive.sqlite3"
-            with open_store(path) as connection:
+            with closing(open_store(path)) as connection:
                 self.assertEqual(import_alerts(connection, [item]), 1)
                 self.assertEqual(import_alerts(connection, [item]), 0)
                 self.assertEqual(recent_alerts(connection)[0]["signature"], "Controlled test alert")
-            with open_store(path) as connection:
+            with closing(open_store(path)) as connection:
                 self.assertEqual(len(recent_alerts(connection)), 1)
 
     def test_import_real_eve_jsonl(self):
