@@ -15,6 +15,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Compile Python sources
-        run: python -m py_compile net_monitor.py netguard_ids.py netguard_discovery.py netguard_inspector.py dedektifx_suricata.py
+        run: python -m py_compile net_monitor.py netguard_ids.py netguard_discovery.py netguard_inspector.py dedektifx_suricata.py dedektifx_tools.py
       - name: Run isolated integration tests
         run: python -m unittest discover -s tests -v
