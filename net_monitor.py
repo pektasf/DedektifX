@@ -4724,6 +4724,10 @@ from dedektifx_tools import catalog as security_tool_catalog
 from dedektifx_zap import configured_status as zap_report_status
 
 
+# Host-owned hotspot telemetry (local interface counters only).
+from dedektifx_hotspot_monitor import hotspot_status as dx_hotspot_status
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4749,6 +4753,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(api_data(), ensure_ascii=False)
                 self._send(200, body.encode("utf-8"),
                            "application/json; charset=utf-8")
+            elif path == "/api/hotspot_traffic":
+                body = json.dumps(dx_hotspot_status(CTX.get("fake_wifi")), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
             elif path == "/api/zap_findings":
                 body = json.dumps(zap_report_status(), ensure_ascii=False).encode("utf-8")
                 self._send(200, body, "application/json; charset=utf-8")
@@ -5749,6 +5756,51 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       badge.textContent = 'Veri alınamadı';
       box.textContent = 'Web denetimi raporu yüklenemedi.';
     }
+  })();
+  </script>
+  <!-- Local hotspot telemetry, never packet interception -->
+  <section class="panel" id="dxHotspotTraffic" style="margin-top:18px">
+    <div class="panel-head"><div>
+      <h2 class="panel-title">📶 Hotspot Trafik İzleme</h2>
+      <div class="panel-hint">Kendi bilgisayarındaki sanal ağ adaptörü · paket içeriği toplanmaz</div>
+    </div><span class="panel-hint" id="dxHotspotTrafficStatus">Yükleniyor</span></div>
+    <div id="dxHotspotTrafficValues" style="padding:12px 16px;color:var(--muted)">
+      Adaptör bilgisi okunuyor...
+    </div>
+  </section>
+  <script>
+  (function () {
+    const status = document.getElementById('dxHotspotTrafficStatus');
+    const values = document.getElementById('dxHotspotTrafficValues');
+    if (!status || !values) return;
+    async function refreshHotspotTraffic() {
+      try {
+        const r = await fetch('/api/hotspot_traffic', {cache:'no-store'});
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const data = await r.json();
+        if (!data.active) {
+          status.textContent = 'Pasif';
+          values.textContent = 'Uygulama tarafından yönetilen aktif hotspot bulunamadı.';
+          return;
+        }
+        if (!data.ok) {
+          status.textContent = 'Ölçüm kullanılamıyor';
+          values.textContent = 'Sanal adaptör trafik sayacı okunamadı: ' + String(data.error || 'unknown');
+          return;
+        }
+        status.textContent = 'Canlı sayaç';
+        const formatRate = n => ((Number(n) || 0) / 1024).toFixed(1) + ' KiB/sn';
+        values.textContent = 'Giden: ' + formatRate(data.sent_bps) +
+          ' · Gelen: ' + formatRate(data.recv_bps) +
+          ' · Paket: ' + data.packets_sent + ' ↑ / ' + data.packets_recv + ' ↓' +
+          ' · Adaptör: ' + data.interface;
+      } catch (error) {
+        status.textContent = 'Bağlantı hatası';
+        values.textContent = 'Trafik sayacı API erişilemiyor.';
+      }
+    }
+    refreshHotspotTraffic();
+    setInterval(refreshHotspotTraffic, 3000);
   })();
   </script>
   </section>
