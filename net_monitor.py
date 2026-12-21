@@ -5465,6 +5465,9 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg><span class="nav-label">Tüm Cihazlar & Excel</span></span>
       <span class="nav-badge" id="navAuditCount">0</span>
     </div>
+    <div class="nav-item" data-tab="guide" tabindex="0" title="Kullanım Kılavuzu">
+      <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8M8 11h8"/></svg><span class="nav-label">Kullanım Kılavuzu</span></span>
+    </div>
     <div class="nav-item" data-tab="terminal" tabindex="0" title="Panel Terminali">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="nav-label">Terminal</span></span>
       <span class="nav-badge">CLI</span>
@@ -5864,6 +5867,58 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
     }
   })();
   </script>
+  </section>
+
+  <!-- KULLANIM KILAVUZU: integrated, available offline -->
+  <section class="section" id="tab-guide" aria-label="Kullanım Kılavuzu">
+    <div class="panel" style="padding:22px">
+      <div class="panel-head">
+        <div><h2 class="panel-title">📘 DEDEKTİF X Kullanım Kılavuzu</h2>
+        <div class="panel-hint">Kurulum, ağ analizi, güvenlik kontrolleri, raporlama ve sorun giderme</div></div>
+        <button class="btn btn-norm" type="button" onclick="window.print()">Yazdır / PDF</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:9px;margin:15px 0">
+        <a class="btn btn-ghost" href="#dx-guide-start">Başlangıç</a>
+        <a class="btn btn-ghost" href="#dx-guide-devices">Cihazlar</a>
+        <a class="btn btn-ghost" href="#dx-guide-ids">IDS / PCAP</a>
+        <a class="btn btn-ghost" href="#dx-guide-hotspot">Hotspot</a>
+        <a class="btn btn-ghost" href="#dx-guide-defense">Savunma</a>
+        <a class="btn btn-ghost" href="#dx-guide-help">Sorun Giderme</a>
+      </div>
+      <article style="max-width:940px;line-height:1.8">
+      <h3 id="dx-guide-start" style="color:var(--cyan)">1. Kurulum ve ilk açılış</h3>
+      <p>Windows 11 ve Python 3.9+ kullanın. Proje klasöründe <code>baslat.bat</code> dosyasını çalıştırın veya PowerShell'de aşağıdaki komutları girin. Yönetici izni istenebilir.</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">python -m pip install -r requirements.txt
+python net_monitor.py</pre>
+      <p>Kontrol merkezi: <strong>http://127.0.0.1:8080</strong>. Güvenlik nedeniyle panel şu anda yalnızca yerel bilgisayardan açılır. Ağ yakalama için Npcap veya uygun adaptör gerekebilir.</p>
+      <h3 id="dx-guide-devices" style="color:var(--cyan)">2. Cihazları inceleme</h3>
+      <p><strong>Genel Bakış</strong> ağ durumunu ve ana metrikleri gösterir. <strong>Cihazlar &amp; Kontrol</strong> IP, MAC, üretici ve cihaz durumlarını listeler. <strong>Cihaz Odak</strong> tek cihazın inceleme sonuçlarını gösterir. Port ve servis değerlendirmelerini yalnızca sahibi olduğunuz veya izinli hedeflerde çalıştırın. Tanı bilgileri her cihazda eksiksiz olmayabilir.</p>
+      <h3 id="dx-guide-ids" style="color:var(--cyan)">3. IDS, paket kaydı ve bulgular</h3>
+      <p><strong>Gelen Ping &amp; IDS</strong> algılanan olayları gösterir. Gerçek Suricata alarmı için harici sensörün EVE JSON kaydı gerekir. Kaynak yolunu uygulamayı başlatmadan önce PowerShell'de ayarlayın:</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">$env:DEDEKTIFX_SURICATA_EVE_PATH = "C:\\suricata\\log\\eve.json"</pre>
+      <p>Önceden kaydedilmiş Ethernet PCAP dosyasını analiz etmek için:</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">$env:DEDEKTIFX_PCAP_PATH = "C:\\captures\\test.pcap"
+python net_monitor.py</pre>
+      <p>PCAP panelinde paket, protokol ve IP akış istatistikleri bulunur. PCAPNG, Wi-Fi Radiotap ve paket içerik analizi şu an desteklenmiyor. ZAP raporu için <code>DEDEKTIFX_ZAP_REPORT_PATH</code> değişkenini kullanabilirsiniz.</p>
+      <h3 id="dx-guide-hotspot" style="color:var(--cyan)">4. Wi-Fi ve hotspot</h3>
+      <p>Hotspot oluşturma Windows Wi-Fi Direct desteğine bağlıdır. <strong>Hotspot Trafik İzleme</strong> uygulamanın yönettiği sanal adaptördeki gelen/giden bayt ve paket sayaçlarını gösterir. Paket gövdesi, parola veya şifreli içerik toplamıyor. Kablosuz güvenlik bulguları adaptörün yakalama yeteneklerine bağlı olarak değişir.</p>
+      <h3 id="dx-guide-defense" style="color:var(--cyan)">5. Savunma ve erişim kontrolü</h3>
+      <p>Nmap gerekiyorsa ayrıca kurun. Yerel Windows güvenlik duvarıyla özel bir IPv4 adresini bu bilgisayardan engelleyip geri açabilirsiniz; bu işlem hedef cihazı router'dan atmaz:</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">python dedektifx_defense.py --target 192.168.1.25 --action block --approve
+python dedektifx_defense.py --target 192.168.1.25 --action release --approve</pre>
+      <p>Her savunma işleminin etkisini ve geri alındığını doğrulayın. İzinsiz ağlarda trafik bozacak işlemler uygulamayın.</p>
+      <h3 style="color:var(--cyan)">6. Dünya haritası, raporlar ve akademik sunum</h3>
+      <p><strong>Dünya Siber Tehdit Haritası</strong> harici sağlayıcı telemetrisidir; yerel alarm kaydı değildir. <strong>Olay Günlüğü</strong> ve <strong>Tüm Cihazlar &amp; Excel</strong> bölümlerinden desteklenen çıktıları inceleyin. Sunumda ölçüm zamanı, kapsam, bulgu, savunma ve tekrar test sonuçlarını ayrı belirtin.</p>
+      <h3 id="dx-guide-help" style="color:var(--cyan)">7. Sorun giderme</h3>
+      <details><summary><strong>Panel açılmıyor</strong></summary><p>Terminalde hata kontrolü yapın. Port doluysa <code>python net_monitor.py --port 8081</code> kullanın ve <code>http://127.0.0.1:8081</code> adresini açın.</p></details>
+      <details><summary><strong>Hiç cihaz görünmüyor</strong></summary><p>Wi-Fi/Ethernet bağlantısını, Windows izinlerini, adaptör seçimini ve Npcap kurulumunu kontrol edin. İstemci izolasyonu keşfi kısıtlayabilir.</p></details>
+      <details><summary><strong>Suricata / PCAP paneli boş</strong></summary><p>Dosya yolunu, dosya erişimini ve desteklenen biçimi kontrol edin. Suricata kurulmadan EVE alarmı oluşmaz. Klasik Ethernet PCAP haricindeki kayıtlar henüz desteklenmiyor.</p></details>
+      <details><summary><strong>Hotspot çalışmıyor</strong></summary><p>Wi-Fi Direct desteği, adaptör sürücüsü ve Windows hotspot durumunu doğrulayın. Trafik sayacı bulunamıyorsa bu durum sonuç ekranında belirtilir.</p></details>
+      <details><summary><strong>Bir müdahale başarısız</strong></summary><p>Yönetici yetkilerini, hedef kapsamını ve işletim sistemi yanıtını kontrol edin; arayüz mesajı tek başına doğrulama değildir.</p></details>
+      <h3 style="color:var(--cyan)">8. Kapatma ve veri güvenliği</h3>
+      <p>Uygulamayı terminalden kapatın; aktif işlemler varsa önce geri yüklemeyi doğrulayın. Olay kayıtları ve PCAP dosyaları hassas bilgiler içerebilir. Bu dosyaları açık kaynak GitHub deposuna yüklemeyin.</p>
+      </article>
+    </div>
   </section>
 
   <!-- TAB 2: CİHAZLAR & KONTROL -->
