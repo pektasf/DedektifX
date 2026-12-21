@@ -51,26 +51,29 @@ def run_ps(script, *, runner=subprocess.run):
 
 
 def inspect_rule(target, *, runner=subprocess.run):
-    """Return operational status from Windows, never from a local cached flag."""
+    """Confirm the exact inbound/outbound pair through Windows Firewall."""
     name = rule_name(target)
     script = (
         "$ErrorActionPreference = 'Stop';"
-        "$r = Get-NetFirewallRule -DisplayName '" + name + "' -ErrorAction SilentlyContinue;"
-        "if (-not $r) { Write-Output 'ABSENT'; exit 0 };"
+        "$names = @('" + name + "_IN','" + name + "_OUT');"
+        "$count = 0;"
+        "foreach ($n in $names) {"
+        "$r = Get-NetFirewallRule -DisplayName $n -ErrorAction SilentlyContinue;"
+        "if ($r -and $r.Enabled -eq 'True' -and $r.Action -eq 'Block') {"
         "$a = $r | Get-NetFirewallAddressFilter;"
-        "$d = @($r | Select-Object -ExpandProperty Direction);"
-        "Write-Output ('FOUND|' + $r.Enabled + '|' + $r.Direction + '|' + "
-        "($a.RemoteAddress -join ','))"
+        "if ($a.RemoteAddress -contains '" + target + "') { $count++ }"
+        "}"
+        "};"
+        "Write-Output $count"
     )
     result = run_ps(script, runner=runner)
     if result.returncode != 0:
         raise RuntimeError("Firewall rule inspection failed")
     output = result.stdout.strip()
-    if output == "ABSENT":
-        return {"target": target, "exists": False, "verified": True}
-    return {"target": target, "exists": output.startswith("FOUND|"),
-            "verified": False, "raw_status": output[:200]}
-
+    if output not in ("0", "1", "2"):
+        raise RuntimeError("Unexpected firewall inspection output")
+    return {"target": target, "blocked": output == "2",
+            "present_rules": int(output), "verified": True}
 
 def apply_host_block(target, action, *, approved=False, runner=subprocess.run,
                      platform_check=admin_ready):
@@ -108,8 +111,13 @@ def apply_host_block(target, action, *, approved=False, runner=subprocess.run,
     if result.returncode != 0:
         raise RuntimeError("Windows firewall rejected operation: " +
                            (result.stderr or "unknown error")[:200])
+    result_state = inspect_rule(target, runner=runner)
+    verified = result_state["blocked"] if action == "block" else result_state["present_rules"] == 0
+    if not verified:
+        raise RuntimeError("Firewall action could not be verified")
     return {"action": action, "target": target, "applied": True,
-            "scope": "local-windows-host", "checked_at": datetime.now(timezone.utc).isoformat()}
+            "verified": verified, "scope": "local-windows-host",
+            "checked_at": datetime.now(timezone.utc).isoformat()}
 
 
 def main(argv=None):
