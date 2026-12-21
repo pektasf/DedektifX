@@ -4708,6 +4708,14 @@ def set_stealth_mode(enable: bool, spoof_mac: bool = False):
         return True, STEALTH_STATE["last_msg"]
 
 
+# Optional read-only Suricata IDS feed. The main app works without the adapter.
+try:
+    from dedektifx_suricata import configured_status as external_ids_status
+except ImportError:
+    def external_ids_status():
+        return {"ok": False, "configured": False, "source": "suricata", "alerts": []}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4733,6 +4741,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(api_data(), ensure_ascii=False)
                 self._send(200, body.encode("utf-8"),
                            "application/json; charset=utf-8")
+            elif path == "/api/ids_external":
+                body = json.dumps(external_ids_status(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
             elif path == "/api/session_audit":
                 payload_out = {
                     "running": FULL_AUDIT_STATE.get("running", False),
@@ -9554,6 +9565,38 @@ window.addEventListener("resize", () => {
 
 update();
 setInterval(update, 2000);
+</script>
+<script>
+// External IDS alerts are shown inside the existing overview, not as a separate lab screen.
+(function () {
+  const target = document.getElementById('miniEventFeed');
+  if (!target || !target.parentElement) return;
+  const pane = document.createElement('div');
+  pane.className = 'panel';
+  pane.style.marginTop = '16px';
+  pane.innerHTML = '<div class="panel-head"><h2 class="panel-title">Harici IDS · Suricata</h2><span class="panel-hint" id="dxExternalIdsState">Yükleniyor</span></div><div class="feed" id="dxExternalIdsFeed" style="max-height:240px"></div>';
+  const overview = target.closest('.section') || target.parentElement.parentElement;
+  overview.appendChild(pane);
+  async function updateExternalIds() {
+    const state = document.getElementById('dxExternalIdsState');
+    const feed = document.getElementById('dxExternalIdsFeed');
+    try {
+      const response = await fetch('/api/ids_external', {cache: 'no-store'});
+      if (!response.ok) throw new Error('API unavailable');
+      const result = await response.json();
+      state.textContent = !result.configured ? 'Yapılandırılmadı' : (result.ok ? 'Aktif · ' + result.alerts.length + ' alarm' : 'Log okunamadı');
+      const safe = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+      feed.innerHTML = (result.alerts || []).slice(0, 20).map(x =>
+        '<div class="feed-item"><span class="feed-time">' + safe(x.timestamp) + '</span><span class="feed-ip">' + safe(x.src_ip) + '</span><span class="site-dev">' + safe(x.signature) + '</span></div>'
+      ).join('') || '<div class="empty-state">Harici IDS alarmı yok veya Suricata EVE dosyası yapılandırılmamış.</div>';
+    } catch (e) {
+      state.textContent = 'Bağlantı hatası';
+      feed.textContent = 'Harici IDS verileri alınamadı.';
+    }
+  }
+  updateExternalIds();
+  setInterval(updateExternalIds, 8000);
+})();
 </script>
 </body>
 </html>
