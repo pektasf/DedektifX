@@ -289,3 +289,8 @@ DedektifX, Scapy bağımlılığının GPL-2.0-only lisansı ile uyumlu olması 
 ## Katkı ve güvenlik
 
 Katkı göndermeden önce [CONTRIBUTING.md](CONTRIBUTING.md) ve [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) dosyalarını okuyun. Güvenlik açıkları için [SECURITY.md](SECURITY.md) yönergelerini izleyin. Gerçek ağ envanteri, MAC/IP listesi, paket yakalama dosyası, log, parola veya kişisel veri paylaşmayın; yalnızca sentetik örnek kullanın.
+
+
+## DEDEKTİF X geliştirme laboratuvarı
+
+Panel içindeki **Kullanım Kılavuzu** sekmesine ve [çevrimdışı kullanım kılavuzuna](docs/KULLANIM_KILAVUZU.md) bakın. [Ürün teslim planı](docs/PRODUCT_COMPLETION_PLAN.md) doğrulama sınırlarını açıklar. Ayrıcalıklı ağ eylemleri üretim ortamına hazır sayılmaz; gerçek Windows donanım testi gereklidir.
