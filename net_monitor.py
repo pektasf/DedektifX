@@ -4744,6 +4744,32 @@ def _is_local_web_request(headers):
         return False
 
 
+# Optional read-only Suricata IDS feed. The main app works without the adapter.
+try:
+    from dedektifx_event_store import configured_archive as external_ids_status
+except ImportError:
+    def external_ids_status():
+        return {"ok": False, "configured": False, "source": "suricata", "alerts": []}
+
+
+# Read-only security research tool registry (never executes external tooling).
+from dedektifx_tools import catalog as security_tool_catalog
+
+
+# Read-only import of findings from the user's own authorized ZAP report.
+from dedektifx_zap import configured_status as zap_report_status
+
+
+# Host-owned hotspot telemetry (local interface counters only).
+from dedektifx_hotspot_monitor import hotspot_status as dx_hotspot_status
+
+
+from dedektifx_http_security import is_loopback_bind, request_denial
+
+
+from dedektifx_pcap import configured_status as pcap_summary_status
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4763,6 +4789,11 @@ class Handler(BaseHTTPRequestHandler):
         if not _is_local_web_request(self.headers):
             self._send(403, b"Local access only", "text/plain; charset=utf-8")
             return
+        denial = request_denial("GET", self.headers, client_ip=self.client_address[0])
+        if denial:
+            self._send(denial[0], json.dumps({"ok": False, "error": denial[1]}).encode("utf-8"),
+                       "application/json; charset=utf-8")
+            return
         path = self.path.split("?")[0]
         try:
             if path == "/":
@@ -4772,6 +4803,21 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps(api_data(), ensure_ascii=False)
                 self._send(200, body.encode("utf-8"),
                            "application/json; charset=utf-8")
+            elif path == "/api/hotspot_traffic":
+                body = json.dumps(dx_hotspot_status(CTX.get("fake_wifi")), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            elif path == "/api/zap_findings":
+                body = json.dumps(zap_report_status(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            elif path == "/api/security_tools":
+                body = json.dumps(security_tool_catalog(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            elif path == "/api/pcap_summary":
+                body = json.dumps(pcap_summary_status(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
+            elif path == "/api/ids_external":
+                body = json.dumps(external_ids_status(), ensure_ascii=False).encode("utf-8")
+                self._send(200, body, "application/json; charset=utf-8")
             elif path == "/api/session_audit":
                 payload_out = {
                     "running": FULL_AUDIT_STATE.get("running", False),
@@ -4815,6 +4861,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not _is_local_web_request(self.headers) or not self.headers.get("Origin"):
             self._send(403, b"Local same-origin requests only", "text/plain; charset=utf-8")
+            return
+        denial = request_denial("POST", self.headers, client_ip=self.client_address[0])
+        if denial:
+            self.close_connection = True
+            self._send(denial[0], json.dumps({"ok": False, "error": denial[1]}).encode("utf-8"),
+                       "application/json; charset=utf-8")
             return
         path = self.path.split("?")[0]
         try:
@@ -4991,6 +5043,8 @@ class Handler(BaseHTTPRequestHandler):
 def start_web(host, port):
     if not _is_loopback_host(host):
         raise ValueError("Güvenlik nedeniyle web paneli yalnızca localhost/loopback adresinde dinleyebilir.")
+    if not is_loopback_bind(host):
+        raise ValueError("Unsafe bind address: DEDEKTIF X currently requires local-only web access")
     server = ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -5455,6 +5509,9 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/></svg><span class="nav-label">Tüm Cihazlar & Excel</span></span>
       <span class="nav-badge" id="navAuditCount">0</span>
     </div>
+    <div class="nav-item" data-tab="guide" tabindex="0" title="Kullanım Kılavuzu">
+      <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8M8 11h8"/></svg><span class="nav-label">Kullanım Kılavuzu</span></span>
+    </div>
     <div class="nav-item" data-tab="terminal" tabindex="0" title="Panel Terminali">
       <span class="nav-text"><svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg><span class="nav-label">Terminal</span></span>
       <span class="nav-badge">CLI</span>
@@ -5680,6 +5737,231 @@ body.topo-focus-mode .topo-inspector{max-height:calc(100vh - 235px);height:calc(
         <button class="btn btn-watch" onclick="runSafeBrowse()">🔍 Güvenli İncele</button>
       </div>
       <div id="safeBrowseResult" style="font-size:12px;color:var(--muted)">Bir adres girip <b>Güvenli İncele</b> butonuna basarak HTTPS, güvenlik başlıkları ve temiz metin özetini kontrol edebilirsiniz.</div>
+    </div>
+  <!-- Global threat telemetry: provider-hosted real-time visualization. -->
+  <section class="panel" aria-label="Dünya siber tehdit haritası" id="dxWorldThreatPanel" style="margin-top:20px">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title">🌍 Dünya Siber Tehdit Haritası</h2>
+        <div class="panel-hint">Kaspersky Cyberthreat Live Map · sağlayıcı kaynaklı küresel telemetri</div>
+      </div>
+      <a class="btn btn-ghost" href="https://cybermap.kaspersky.com/en/" target="_blank" rel="noopener noreferrer">Kaynağında aç ↗</a>
+    </div>
+    <div style="padding:0 14px 14px">
+      <p style="font-size:12px;color:var(--muted);margin:0 0 10px">
+        Bu harita Kaspersky tarafından gözlemlenen tehditleri görselleştirir; dünyadaki tüm saldırıları veya bu bilgisayara yönelik saldırıları göstermez. Verinin kapsamı, güncellenme sıklığı ve erişilebilirliği sağlayıcıya bağlıdır.
+      </p>
+      <iframe
+        title="Kaspersky gerçek zamanlı küresel siber tehdit haritası"
+        src="https://cybermap.kaspersky.com/en/widget/dynamic/dark"
+        loading="lazy"
+        referrerpolicy="no-referrer"
+        sandbox="allow-scripts allow-same-origin allow-popups"
+        style="display:block;width:100%;height:470px;min-height:320px;border:1px solid var(--border);border-radius:12px;background:#06080f"
+      ></iframe>
+      <p style="font-size:11px;color:var(--dim);margin:9px 0 0">
+        Üçüncü taraf harita internet bağlantısı gerektirir. Ağ verileriniz Kaspersky'ye DEDEKTİF X tarafından gönderilmez; haritayı yükleyen tarayıcı ise doğrudan sağlayıcıyla bağlantı kurar. Görünmezse yukarıdaki kaynak bağlantısını kullanın.
+      </p>
+    </div>
+  </section>
+  <!-- Curated security tool references; read-only, no command execution. -->
+  <section class="panel" id="dxToolRegistry" style="margin-top:18px" aria-label="Güvenlik araştırma araçları">
+    <div class="panel-head"><div>
+      <h2 class="panel-title">🧰 Güvenlik Test Araçları</h2>
+      <div class="panel-hint">Kaynaklar, entegrasyon durumları ve test kapsamları · salt okunur katalog</div>
+    </div><span class="tag tag-watch">Komut çalıştırmaz</span></div>
+    <div class="feed" id="dxToolRegistryFeed" style="padding:12px">
+      <span style="color:var(--muted)">Araç kataloğu yükleniyor...</span>
+    </div>
+  </section>
+  <script>
+  (async function () {
+    const box = document.getElementById('dxToolRegistryFeed');
+    if (!box) return;
+    const escapeText = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    try {
+      const res = await fetch('/api/security_tools', {cache:'no-store'});
+      if (!res.ok) throw new Error('catalogue request failed');
+      const data = await res.json();
+      box.innerHTML = (data.tools || []).map(t =>
+        '<div class="feed-item" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+        '<a href="' + escapeText(t.url) + '" target="_blank" rel="noopener noreferrer" style="font-weight:700;color:var(--cyan)">' +
+        escapeText(t.name) + '</a>' +
+        '<span class="tag tag-off">' + escapeText(t.mode) + '</span>' +
+        '<span class="site-dev">' + escapeText(t.description) + '</span></div>'
+      ).join('');
+    } catch(e) {
+      box.textContent = 'Araç kataloğu okunamadı. Ağ analiz panelleri etkilenmez.';
+    }
+  })();
+  </script>
+  <!-- Web security assessment findings imported from a locally approved ZAP report. -->
+  <section class="panel" id="dxWebAssessment" style="margin-top:18px">
+    <div class="panel-head">
+      <h2 class="panel-title">🛡️ Web Güvenlik Denetimi · ZAP</h2>
+      <span class="panel-hint" id="dxZapStatus">Rapor kaynağı kontrol ediliyor</span>
+    </div>
+    <div class="feed" id="dxZapFindings" style="padding:12px"></div>
+  </section>
+  <script>
+  (async function () {
+    const box = document.getElementById('dxZapFindings');
+    const badge = document.getElementById('dxZapStatus');
+    if (!box || !badge) return;
+    const esc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g,
+      (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    try {
+      const r = await fetch('/api/zap_findings', {cache:'no-store'});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const result = await r.json();
+      badge.textContent = !result.configured ? 'Yapılandırılmadı' :
+        (result.ok ? String(result.findings.length) + ' bulgu' : 'Rapor okunamadı');
+      box.innerHTML = (result.findings || []).slice(0, 30).map(f =>
+        '<div class="feed-item"><span class="tag tag-watch">Risk: ' + esc(f.risk) +
+        '</span><b>' + esc(f.name) + '</b><span class="site-dev">' + esc(f.site) +
+        '</span></div>'
+      ).join('') || '<div class="empty-state">İçe aktarılmış ZAP güvenlik bulgusu yok.</div>';
+    } catch (_) {
+      badge.textContent = 'Veri alınamadı';
+      box.textContent = 'Web denetimi raporu yüklenemedi.';
+    }
+  })();
+  </script>
+  <!-- Local hotspot telemetry, never packet interception -->
+  <section class="panel" id="dxHotspotTraffic" style="margin-top:18px">
+    <div class="panel-head"><div>
+      <h2 class="panel-title">📶 Hotspot Trafik İzleme</h2>
+      <div class="panel-hint">Kendi bilgisayarındaki sanal ağ adaptörü · paket içeriği toplanmaz</div>
+    </div><span class="panel-hint" id="dxHotspotTrafficStatus">Yükleniyor</span></div>
+    <div id="dxHotspotTrafficValues" style="padding:12px 16px;color:var(--muted)">
+      Adaptör bilgisi okunuyor...
+    </div>
+  </section>
+  <script>
+  (function () {
+    const status = document.getElementById('dxHotspotTrafficStatus');
+    const values = document.getElementById('dxHotspotTrafficValues');
+    if (!status || !values) return;
+    async function refreshHotspotTraffic() {
+      try {
+        const r = await fetch('/api/hotspot_traffic', {cache:'no-store'});
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const data = await r.json();
+        if (!data.active) {
+          status.textContent = 'Pasif';
+          values.textContent = 'Uygulama tarafından yönetilen aktif hotspot bulunamadı.';
+          return;
+        }
+        if (!data.ok) {
+          status.textContent = 'Ölçüm kullanılamıyor';
+          values.textContent = 'Sanal adaptör trafik sayacı okunamadı: ' + String(data.error || 'unknown');
+          return;
+        }
+        status.textContent = 'Canlı sayaç';
+        const formatRate = n => ((Number(n) || 0) / 1024).toFixed(1) + ' KiB/sn';
+        values.textContent = 'Giden: ' + formatRate(data.sent_bps) +
+          ' · Gelen: ' + formatRate(data.recv_bps) +
+          ' · Paket: ' + data.packets_sent + ' ↑ / ' + data.packets_recv + ' ↓' +
+          ' · Adaptör: ' + data.interface;
+      } catch (error) {
+        status.textContent = 'Bağlantı hatası';
+        values.textContent = 'Trafik sayacı API erişilemiyor.';
+      }
+    }
+    refreshHotspotTraffic();
+    setInterval(refreshHotspotTraffic, 3000);
+  })();
+  </script>
+  <!-- Offline packet evidence summary; no live interception. -->
+  <section class="panel" id="dxPcapSummary" style="margin-top:18px">
+    <div class="panel-head"><div>
+      <h2 class="panel-title">📁 PCAP İnceleme</h2>
+      <div class="panel-hint">Yerel dosyadan gerçek paket protokol ve uç nokta istatistikleri</div>
+    </div><span class="panel-hint" id="dxPcapStatus">Kontrol ediliyor</span></div>
+    <div id="dxPcapValues" style="padding:12px 16px;color:var(--muted)">Kayıt özeti yükleniyor...</div>
+  </section>
+  <script>
+  (async function () {
+    const status = document.getElementById('dxPcapStatus');
+    const output = document.getElementById('dxPcapValues');
+    if (!status || !output) return;
+    try {
+      const r = await fetch('/api/pcap_summary', {cache:'no-store'});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const x = await r.json();
+      if (!x.configured) {
+        status.textContent = 'Dosya seçilmedi';
+        output.textContent = 'DEDEKTIFX_PCAP_PATH ortam değişkeniyle analiz edilecek PCAP dosyasını belirleyin.';
+        return;
+      }
+      if (!x.ok) {
+        status.textContent = 'Okuma başarısız';
+        output.textContent = 'PCAP dosyası açılamadı veya desteklenmeyen format: ' + String(x.error || 'bilinmiyor');
+        return;
+      }
+      status.textContent = 'Özet hazır';
+      const p = x.summary;
+      const protocols = Object.entries(p.protocol_counts || {}).map(([name,n]) => name + ': ' + n).join(' · ');
+      output.textContent = 'Paket: ' + p.packets + ' · Protokoller: ' + protocols +
+        ' · Eksik kayıt: ' + p.incomplete_records +
+        ' · Paket içerikleri saklanmıyor.';
+    } catch (e) {
+      status.textContent = 'API erişilemiyor';
+      output.textContent = 'PCAP inceleme API bağlantısı kurulamadı.';
+    }
+  })();
+  </script>
+  </section>
+
+  <!-- KULLANIM KILAVUZU: integrated, available offline -->
+  <section class="section" id="tab-guide" aria-label="Kullanım Kılavuzu">
+    <div class="panel" style="padding:22px">
+      <div class="panel-head">
+        <div><h2 class="panel-title">📘 DEDEKTİF X Kullanım Kılavuzu</h2>
+        <div class="panel-hint">Kurulum, ağ analizi, güvenlik kontrolleri, raporlama ve sorun giderme</div></div>
+        <button class="btn btn-norm" type="button" onclick="window.print()">Yazdır / PDF</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:9px;margin:15px 0">
+        <a class="btn btn-ghost" href="#dx-guide-start">Başlangıç</a>
+        <a class="btn btn-ghost" href="#dx-guide-devices">Cihazlar</a>
+        <a class="btn btn-ghost" href="#dx-guide-ids">IDS / PCAP</a>
+        <a class="btn btn-ghost" href="#dx-guide-hotspot">Hotspot</a>
+        <a class="btn btn-ghost" href="#dx-guide-defense">Savunma</a>
+        <a class="btn btn-ghost" href="#dx-guide-help">Sorun Giderme</a>
+      </div>
+      <article style="max-width:940px;line-height:1.8">
+      <h3 id="dx-guide-start" style="color:var(--cyan)">1. Kurulum ve ilk açılış</h3>
+      <p>Windows 11 ve Python 3.9+ kullanın. Proje klasöründe <code>baslat.bat</code> dosyasını çalıştırın veya PowerShell'de aşağıdaki komutları girin. Yönetici izni istenebilir.</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">python -m pip install -r requirements.txt
+python net_monitor.py</pre>
+      <p>Kontrol merkezi: <strong>http://127.0.0.1:8080</strong>. Güvenlik nedeniyle panel şu anda yalnızca yerel bilgisayardan açılır. Ağ yakalama için Npcap veya uygun adaptör gerekebilir.</p>
+      <h3 id="dx-guide-devices" style="color:var(--cyan)">2. Cihazları inceleme</h3>
+      <p><strong>Genel Bakış</strong> ağ durumunu ve ana metrikleri gösterir. <strong>Cihazlar &amp; Kontrol</strong> IP, MAC, üretici ve cihaz durumlarını listeler. <strong>Cihaz Odak</strong> tek cihazın inceleme sonuçlarını gösterir. Port ve servis değerlendirmelerini yalnızca sahibi olduğunuz veya izinli hedeflerde çalıştırın. Tanı bilgileri her cihazda eksiksiz olmayabilir.</p>
+      <h3 id="dx-guide-ids" style="color:var(--cyan)">3. IDS, paket kaydı ve bulgular</h3>
+      <p><strong>Gelen Ping &amp; IDS</strong> algılanan olayları gösterir. Gerçek Suricata alarmı için harici sensörün EVE JSON kaydı gerekir. Kaynak yolunu uygulamayı başlatmadan önce PowerShell'de ayarlayın:</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">$env:DEDEKTIFX_SURICATA_EVE_PATH = "C:\\suricata\\log\\eve.json"</pre>
+      <p>Önceden kaydedilmiş Ethernet PCAP dosyasını analiz etmek için:</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">$env:DEDEKTIFX_PCAP_PATH = "C:\\captures\\test.pcap"
+python net_monitor.py</pre>
+      <p>PCAP panelinde paket, protokol ve IP akış istatistikleri bulunur. PCAPNG, Wi-Fi Radiotap ve paket içerik analizi şu an desteklenmiyor. ZAP raporu için <code>DEDEKTIFX_ZAP_REPORT_PATH</code> değişkenini kullanabilirsiniz.</p>
+      <h3 id="dx-guide-hotspot" style="color:var(--cyan)">4. Wi-Fi ve hotspot</h3>
+      <p>Hotspot oluşturma Windows Wi-Fi Direct desteğine bağlıdır. <strong>Hotspot Trafik İzleme</strong> uygulamanın yönettiği sanal adaptördeki gelen/giden bayt ve paket sayaçlarını gösterir. Paket gövdesi, parola veya şifreli içerik toplamıyor. Kablosuz güvenlik bulguları adaptörün yakalama yeteneklerine bağlı olarak değişir.</p>
+      <h3 id="dx-guide-defense" style="color:var(--cyan)">5. Savunma ve erişim kontrolü</h3>
+      <p>Nmap gerekiyorsa ayrıca kurun. Yerel Windows güvenlik duvarıyla özel bir IPv4 adresini bu bilgisayardan engelleyip geri açabilirsiniz; bu işlem hedef cihazı router'dan atmaz:</p>
+      <pre style="white-space:pre-wrap;background:var(--panel-2);padding:12px;border-radius:9px">python dedektifx_defense.py --target 192.168.1.25 --action block --approve
+python dedektifx_defense.py --target 192.168.1.25 --action release --approve</pre>
+      <p>Her savunma işleminin etkisini ve geri alındığını doğrulayın. İzinsiz ağlarda trafik bozacak işlemler uygulamayın.</p>
+      <h3 style="color:var(--cyan)">6. Dünya haritası, raporlar ve akademik sunum</h3>
+      <p><strong>Dünya Siber Tehdit Haritası</strong> harici sağlayıcı telemetrisidir; yerel alarm kaydı değildir. <strong>Olay Günlüğü</strong> ve <strong>Tüm Cihazlar &amp; Excel</strong> bölümlerinden desteklenen çıktıları inceleyin. Sunumda ölçüm zamanı, kapsam, bulgu, savunma ve tekrar test sonuçlarını ayrı belirtin.</p>
+      <h3 id="dx-guide-help" style="color:var(--cyan)">7. Sorun giderme</h3>
+      <details><summary><strong>Panel açılmıyor</strong></summary><p>Terminalde hata kontrolü yapın. Port doluysa <code>python net_monitor.py --port 8081</code> kullanın ve <code>http://127.0.0.1:8081</code> adresini açın.</p></details>
+      <details><summary><strong>Hiç cihaz görünmüyor</strong></summary><p>Wi-Fi/Ethernet bağlantısını, Windows izinlerini, adaptör seçimini ve Npcap kurulumunu kontrol edin. İstemci izolasyonu keşfi kısıtlayabilir.</p></details>
+      <details><summary><strong>Suricata / PCAP paneli boş</strong></summary><p>Dosya yolunu, dosya erişimini ve desteklenen biçimi kontrol edin. Suricata kurulmadan EVE alarmı oluşmaz. Klasik Ethernet PCAP haricindeki kayıtlar henüz desteklenmiyor.</p></details>
+      <details><summary><strong>Hotspot çalışmıyor</strong></summary><p>Wi-Fi Direct desteği, adaptör sürücüsü ve Windows hotspot durumunu doğrulayın. Trafik sayacı bulunamıyorsa bu durum sonuç ekranında belirtilir.</p></details>
+      <details><summary><strong>Bir müdahale başarısız</strong></summary><p>Yönetici yetkilerini, hedef kapsamını ve işletim sistemi yanıtını kontrol edin; arayüz mesajı tek başına doğrulama değildir.</p></details>
+      <h3 style="color:var(--cyan)">8. Kapatma ve veri güvenliği</h3>
+      <p>Uygulamayı terminalden kapatın; aktif işlemler varsa önce geri yüklemeyi doğrulayın. Olay kayıtları ve PCAP dosyaları hassas bilgiler içerebilir. Bu dosyaları açık kaynak GitHub deposuna yüklemeyin.</p>
+      </article>
     </div>
   </section>
 
@@ -9598,6 +9880,38 @@ window.addEventListener("resize", () => {
 
 update();
 setInterval(update, 2000);
+</script>
+<script>
+// External IDS alerts are shown inside the existing overview, not as a separate lab screen.
+(function () {
+  const target = document.getElementById('miniEventFeed');
+  if (!target || !target.parentElement) return;
+  const pane = document.createElement('div');
+  pane.className = 'panel';
+  pane.style.marginTop = '16px';
+  pane.innerHTML = '<div class="panel-head"><h2 class="panel-title">Harici IDS · Suricata</h2><span class="panel-hint" id="dxExternalIdsState">Yükleniyor</span></div><div class="feed" id="dxExternalIdsFeed" style="max-height:240px"></div>';
+  const overview = target.closest('.section') || target.parentElement.parentElement;
+  overview.appendChild(pane);
+  async function updateExternalIds() {
+    const state = document.getElementById('dxExternalIdsState');
+    const feed = document.getElementById('dxExternalIdsFeed');
+    try {
+      const response = await fetch('/api/ids_external', {cache: 'no-store'});
+      if (!response.ok) throw new Error('API unavailable');
+      const result = await response.json();
+      state.textContent = !result.configured ? 'Yapılandırılmadı' : (result.ok ? 'Aktif · ' + result.alerts.length + ' alarm' : 'Log okunamadı');
+      const safe = (value) => String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+      feed.innerHTML = (result.alerts || []).slice(0, 20).map(x =>
+        '<div class="feed-item"><span class="feed-time">' + safe(x.timestamp) + '</span><span class="feed-ip">' + safe(x.src_ip) + '</span><span class="site-dev">' + safe(x.signature) + '</span></div>'
+      ).join('') || '<div class="empty-state">Harici IDS alarmı yok veya Suricata EVE dosyası yapılandırılmamış.</div>';
+    } catch (e) {
+      state.textContent = 'Bağlantı hatası';
+      feed.textContent = 'Harici IDS verileri alınamadı.';
+    }
+  }
+  updateExternalIds();
+  setInterval(updateExternalIds, 8000);
+})();
 </script>
 </body>
 </html>
