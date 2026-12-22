@@ -37,6 +37,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Optional
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 try:
     from netguard_ids import NetGuardIDS
     HAS_IDS = True
@@ -4708,6 +4709,41 @@ def set_stealth_mode(enable: bool, spoof_mac: bool = False):
         return True, STEALTH_STATE["last_msg"]
 
 
+def _is_loopback_host(host):
+    """Return True only for localhost or an IP address assigned to loopback."""
+    value = str(host or "").strip().lower()
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_local_web_request(headers):
+    """Reject non-loopback Host headers and cross-origin browser requests."""
+    host_header = str(headers.get("Host", "")).strip()
+    if not host_header:
+        return False
+    try:
+        parsed_host = urlsplit("//" + host_header)
+        hostname = parsed_host.hostname
+        if not hostname or not _is_loopback_host(hostname):
+            return False
+        origin = headers.get("Origin")
+        if origin:
+            parsed_origin = urlsplit(origin)
+            if parsed_origin.scheme not in ("http", "https"):
+                return False
+            if parsed_origin.netloc.lower() != host_header.lower():
+                return False
+            if not parsed_origin.hostname or not _is_loopback_host(parsed_origin.hostname):
+                return False
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -4724,6 +4760,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not _is_local_web_request(self.headers):
+            self._send(403, b"Local access only", "text/plain; charset=utf-8")
+            return
         path = self.path.split("?")[0]
         try:
             if path == "/":
@@ -4774,6 +4813,9 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_POST(self):
+        if not _is_local_web_request(self.headers) or not self.headers.get("Origin"):
+            self._send(403, b"Local same-origin requests only", "text/plain; charset=utf-8")
+            return
         path = self.path.split("?")[0]
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -4947,6 +4989,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def start_web(host, port):
+    if not _is_loopback_host(host):
+        raise ValueError("Güvenlik nedeniyle web paneli yalnızca localhost/loopback adresinde dinleyebilir.")
     server = ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -9691,7 +9735,7 @@ def main():
     ap.add_argument("--target", default="8.8.8.8", help="İnternet ping hedefi")
     ap.add_argument("--scan-interval", type=int, default=6, help="Tarama aralığı (sn)")
     ap.add_argument("--json", default=os.path.join(LOG_DIR, "devices.json"))
-    ap.add_argument("--host", default="127.0.0.1", help="Web paneli IP")
+    ap.add_argument("--host", default="127.0.0.1", help="Web paneli IP (güvenlik nedeniyle yalnızca localhost/loopback)")
     ap.add_argument("--port", type=int, default=8080, help="Web paneli portu")
     ap.add_argument("--no-web", action="store_true", help="Web panelini kapat")
     ap.add_argument("--ephemeral", action="store_true", help="Disk loglarını yazma ve çıkışta geçici log dosyalarını sil")

@@ -1,8 +1,8 @@
 <div align="center">
 
-# 🛡️ NetGuard SOC v5.0
+# 🕵️ DedektifX — NetGuard SOC
 
-**Sahte Wi-Fi (Rogue AP) • Akıllı Site Ayrıştırma (DPI) • Port/Banner/CVE/Seri No Analizi • Hibrit Ağdan Atma • QoS • Oturum Denetimi (Excel) • Ağda Gizlenme**
+**Windows ağ izleme ve güvenlik laboratuvarı • Cihaz keşfi • IDS • Trafik analizi • Raporlama**
 
 ![Python](https://img.shields.io/badge/Python-3.9%2B-blue?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6?logo=windows&logoColor=white)
@@ -13,7 +13,7 @@
 
 ---
 
-NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) ağınızdaki cihazları izlemek, bant genişliği ve gecikme metriklerini takip etmek, ziyaret edilen web sitelerini sadeleştirerek analiz etmek, port/servis/sürüm/banner ve **seri numarası** tespiti yapmak, bilinen CVE açıklarını **NIST NVD** üzerinden sorgulamak, oturum boyu ağa giren/çıkan tüm cihazları tek butonla tarayıp **Excel (`.xlsx`)** olarak aktarmak, kendi makinenizi ağda gizlemek, hibrit yöntemlerle (ARP zehirleme + TCP RST + 802.11 deauth) cihazları ağdan atmak ve laboratuvar ortamında erişim kontrolü uygulamak için geliştirilmiş bir Python izleme ve kontrol merkezidir. Hem **terminal arayüzü (CLI)** hem de tek dosyalı, bağımsız (framework'süz) **canlı web paneli** sunar.
+DedektifX (NetGuard SOC); yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) ağınızdaki cihazları izlemek, bant genişliği ve gecikme metriklerini takip etmek, ziyaret edilen web sitelerini sadeleştirerek analiz etmek, port/servis/sürüm/banner ve **seri numarası** tespiti yapmak, bilinen CVE açıklarını **NIST NVD** üzerinden sorgulamak, oturum boyu ağa giren/çıkan tüm cihazları tek butonla tarayıp **Excel (`.xlsx`)** olarak aktarmak, kendi makinenizi ağda gizlemek, hibrit yöntemlerle (ARP zehirleme + TCP RST + 802.11 deauth) cihazları ağdan atmak ve laboratuvar ortamında erişim kontrolü uygulamak için geliştirilmiş bir Python izleme ve kontrol merkezidir. Hem **terminal arayüzü (CLI)** hem de tek dosyalı, bağımsız (framework'süz) **canlı web paneli** sunar.
 
 ## 📑 İçindekiler
 
@@ -118,8 +118,8 @@ NetGuard SOC v5.0; yerel ağınızdaki (LAN) ve sahte Wi-Fi (`192.168.137.x`) a�
 **1. Repoyu klonlayın:**
 
 ```bash
-git clone https://github.com/KULLANICI_ADIN/REPO_ADIN.git
-cd REPO_ADIN
+git clone https://github.com/pektasf/DedektifX.git
+cd DedektifX
 ```
 
 **2. Bağımlılıkları kurun:**
@@ -251,13 +251,19 @@ python net_monitor.py --no-web
 | `traffic_log.csv` | Trafik ölçümleri |
 | `events.log` | Olay günlükleri |
 
-Kişisel ve ağ verilerinin repoya sızmaması için `logs/` klasörünü **`.gitignore`** ile hariç tutun:
+Kişisel ve ağ verilerinin repoya sızmaması için `logs/`, kök dizindeki `devices.json` / `events.log` dosyaları ve dışa aktarılan raporlar `.gitignore` ile hariç tutulur. Yalnızca sentetik örnek veri paylaşın; gerçek IP, MAC, hostname, trafik kaydı veya kullanıcı bilgisi eklemeyin.
 
 ```gitignore
-# NetGuard SOC log ve veri dosyaları
 logs/
+devices.json
+events.log
+*.log
+*.py[cod]
 __pycache__/
-*.pyc
+*.pcap
+*.pcapng
+*.csv
+*.xlsx
 ```
 
 ---
@@ -267,3 +273,19 @@ __pycache__/
 Bu araç; **ağ yönetimi, eğitim, laboratuvar denemeleri** ve **kendi sorumluluğunuzdaki ağ/cihazlarda** güvenlik değerlendirmesi ve yama takibi amacıyla tasarlanmıştır.
 
 **İzinsiz veya yetkiniz dışında bulunan ağlarda ve cihazlarda kullanılmamalıdır.** Aracın yasa dışı kullanımından doğacak tüm sorumluluk kullanıcıya aittir.
+
+
+> **Git geçmişi notu:** Bir dosya daha önce commit edildiyse `.gitignore` eklemek geçmişteki kopyalarını kaldırmaz. Gerçek ağ verisi yanlışlıkla yayımlandıysa Git geçmişi ayrıca temizlenmeli ve gerekiyorsa ilgili ağ kimlik bilgileri/anahtarları yenilenmelidir.
+
+## Web paneli güvenlik sınırı
+
+Web paneli varsayılan olarak yalnızca `127.0.0.1` üzerinde çalışır. Güvenlik nedeniyle `--host 0.0.0.0`, LAN IP'si veya genel ağ arayüzünde dinleme desteklenmez. GET istekleri loopback Host başlığıyla sınırlandırılır; POST API istekleri ayrıca aynı-origin `Origin` başlığı gerektirir. Bu korumalar uzaktan erişim veya kimlik doğrulama çözümünün yerine geçmez. Paneli ters proxy ile internete açmayın.
+
+
+## Lisans
+
+DedektifX, Scapy bağımlılığının GPL-2.0-only lisansı ile uyumlu olması amacıyla GNU General Public License v2.0 altında yayımlanır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın. Bağımlılıkların kendi lisansları ayrıca geçerlidir; Scapy'nin lisans bilgisi için [Scapy projesine](https://github.com/secdev/scapy) bakın.
+
+## Katkı ve güvenlik
+
+Katkı göndermeden önce [CONTRIBUTING.md](CONTRIBUTING.md) ve [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) dosyalarını okuyun. Güvenlik açıkları için [SECURITY.md](SECURITY.md) yönergelerini izleyin. Gerçek ağ envanteri, MAC/IP listesi, paket yakalama dosyası, log, parola veya kişisel veri paylaşmayın; yalnızca sentetik örnek kullanın.
